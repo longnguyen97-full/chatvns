@@ -1,8 +1,8 @@
 # ChatVNS
 
-MVP chatbot RAG cho dữ liệu cổ phiếu Việt Nam. Repo này tập trung vào một flow gọn:
+Chatbot **Deterministic Single-Agent + Hybrid RAG** cho dữ liệu cổ phiếu Việt Nam, tập trung vào một luồng gọn:
 
-`collect raw data -> process/chunk -> embed/index -> retrieve -> answer -> Streamlit UI`
+`collect raw data -> process/chunk -> embed/index Qdrant -> deterministic tools + hybrid retrieve -> LLM brain -> Streamlit UI`
 
 ## Demo
 
@@ -10,262 +10,209 @@ MVP chatbot RAG cho dữ liệu cổ phiếu Việt Nam. Repo này tập trung v
 
 Demo cung cấp:
 
-- Chatbot RAG hỏi đáp về dữ liệu cổ phiếu Việt Nam
-- Giao diện Streamlit tiếng Việt
+- Chatbot hỏi đáp & phân tích dữ liệu cổ phiếu Việt Nam
+- Giao diện Streamlit tiếng Việt (kèm Dashboard giám sát & đánh giá)
 
 ## Tài liệu chính
 
-- Data spec: `documents/DATA.md`
-- Nguồn câu hỏi sidebar: `documents/Q&A.md`
-- Q&A JSON được sinh ra: `data/processed/q&a.json`
-
-## Cấu trúc project
-
-```text
-app
-├── agent.py                 # Single-Agent tất định (Deterministic Agent)
-├── tools.py                 # Bộ công cụ tất định (Snapshot, TA, Tài chính, Tin tức, Vĩ mô)
-├── llm.py                   # Bộ não suy luận & chuốt từ (Local Ollama gemma3:4b + Gemini fallback)
-├── pipeline.py
-├── vector_store.py
-├── retriever.py
-├── reranker.py
-├── embeddings.py
-├── rag.py
-├── market_snapshot.py
-├── technical_analysis.py
-├── streamlit_app.py
-├── evaluate.py
-├── prune_raw_runs.py
-├── processing/
-├── prompts/
-└── pages/
-
-bot-collect-data
-└── crawl_raw_data.py
-
-documents
-├── DATAFLOW.md
-└── Q&A.md
-
-data
-├── raw
-├── processed
-├── evaluation
-└── logs
-```
-
-## Setup
-dự án sử dụng uv thay cho pip, mang lại tốc độ setup nhanh đáng kể
-
-1. Khởi tạo dự án rỗng: lệnh này sẽ tạo các files được setup sẵn: .gitignore, .python-version, pyproject.toml, main.py, README.md
-
-```bash
-uv init --python 3.11
-```
-
-2. Cài dependencies:
-
-```bash
-uv add -r requirements.txt
-```
-
-3. Chạy playwright
-
-```bash
-uv run playwright install chromium
-```
-
-## Chạy pipeline
-
-Collect raw data:
-
-```bash
-uv run python -m app.pipeline collect --tickers HPG FPT VCB --include-news --include-charts
-```
-
-Xử lý raw data và index vào Qdrant:
-
-```bash
-uv run python -m app.pipeline index
-```
-
-Mở Streamlit:
-
-```bash
-uv run python -m app.pipeline chat
-```
-
-Website Streamlit có 2 page:
-
-- `Chatbot`: hỏi đáp RAG trên dữ liệu cổ phiếu.
-- `Dashboard`: giám sát dữ liệu raw/processed, indexed chunks, crawl summary và evaluation report.
-- Giao diện dùng bộ mascot trong `assets/mascots`, theme tiếng Việt và `streamlit-extras` cho metric cards.
-
-Chạy end-to-end:
-
-```bash
-uv run python -m app.pipeline all --tickers HPG FPT VCB --include-news --include-charts
-```
-
-Khi chạy `index` hoặc `all`, pipeline sẽ sync `documents/Q&A.md` sang `data/processed/q&a.json` để Streamlit hiển thị sidebar questions.
-
-## Luồng console
-
-```text
-========================================================================
-ChatVNS pipeline
-Command: all
-Flow: collect raw data -> process/chunk -> embed/index Qdrant -> Streamlit
-========================================================================
-
-[1/4] Start Qdrant
-[2/4] Collect raw data
-[3/4] Process and index
-[4/4] Open Streamlit
-```
-
-## Đánh giá hệ thống
-
-Chạy script đánh giá retrieval, generation và performance:
-
-```bash
-.\.venv\Scripts\python.exe -m app.evaluate
-```
-
-Tùy chỉnh top-k, số lần đo latency và file cases:
-
-```bash
-.\.venv\Scripts\python.exe -m app.evaluate --top-k 5 --repeats 3 --cases data/evaluation/eval_cases.json
-```
-
-Bộ evaluation hiện tại đã được rút gọn về một flow duy nhất. Chỉ cần chạy một lệnh để report/Dashboard có đủ: Recall@5, Precision@5, Hit Rate@5, MRR, Faithfulness, Answer Relevancy, Numerical Accuracy và Citation Accuracy:
-
-```bash
-.\.venv\Scripts\python.exe -m app.evaluate
-```
-
-Khi `.env` có `GEMINI_API_KEY`, DeepEval mặc định dùng `GEMINI_MODEL`. Muốn ép dùng model khác thì truyền `--eval-model`, ví dụ `--eval-model gemini-1.5-flash` hoặc `--eval-model gpt-4o-mini`.
-Nếu DeepEval lỗi quota/API hoặc eval case auto-generated thiếu reference cho số liệu/source, report vẫn có score fallback cục bộ và ghi lý do trong `fallback_metrics` của từng case.
-
-Report được sinh ra tại:
-
-- `data/evaluation/reports/*.json`
-- `data/evaluation/reports/*.md`
-
-## Dọn raw artifacts cũ
-
-Xem trước những file cũ sẽ bị dọn:
-
-```bash
-.\.venv\Scripts\python.exe -m app.prune_raw_runs --keep 2
-```
-
-Chỉ dọn cho một scope cụ thể, ví dụ `FPT`:
-
-```bash
-.\.venv\Scripts\python.exe -m app.prune_raw_runs --keep 2 --scope FPT
-```
-
-Thực sự xóa file:
-
-```bash
-.\.venv\Scripts\python.exe -m app.prune_raw_runs --keep 2 --apply
-```
-
-Script này chỉ tác động tới `data/raw` và giữ lại `N` phiên bản mới nhất cho từng artifact logic như `stock_overview`, `ticker_news`, `analysis_report_detail_01`...
+- Tóm tắt kiến trúc hệ thống: `documents/SUMMARY.md`
+- Luồng dữ liệu chi tiết: `documents/DATAFLOW.md`
+- Đánh giá hệ thống: `documents/EVALUATE.md`
+- Tính năng: `documents/FEATURES.md`
+- Nguồn câu hỏi gợi ý sidebar: `documents/Q&A.md` (sync sang `data/processed/q&a.json`)
 
 ## Kiến trúc Single-Agent Tất Định & Local LLM Brain
 
-Hệ thống được thiết kế theo triết lý **Deterministic Single-Agent** nhằm triệt tiêu hoàn toàn rủi ro bịa đặt số liệu (hallucination) trong lĩnh vực tài chính chứng khoán:
+Hệ thống tách biệt việc trích xuất/tính toán sự thật khỏi khâu diễn đạt của LLM để triệt tiêu ảo giác số liệu (hallucination) trong lĩnh vực tài chính chứng khoán:
 
 ```text
-[Người dùng hỏi] 
+[Người dùng hỏi]
        │
        ▼
-[Deterministic Agent] ── Bóc tách Intent & Mã CK (Deterministic Rule-based)
+[Deterministic Agent] ── Phân loại Intent & bóc tách mã CK (Rule-based + multi-turn)
        │
-       ├──► [MarketSnapshotTool]    ── Trích xuất giá hiện tại, biến động, khối lượng, NN mua/bán
+       ├──► [MarketSnapshotTool]    ── Giá hiện tại, biến động, khối lượng, trần/sàn, NN mua/bán
        ├──► [TechnicalAnalysisTool] ── Tính toán toán học: SMA20, SMA50, RSI14, MACD, Bollinger Bands
-       ├──► [FinancialReportTool]   ── Doanh thu, LNST, P/E, P/B, EPS từ BCTC kiểm toán
-       ├──► [NewsAndEventsTool]     ── Tin tức mới nhất, sự kiện chi trả cổ tức
-       └──► [IntermarketMacroTool]  ── Chỉ số liên thị trường (Dow Jones, Dầu, Vàng, DXY)
+       ├──► [FinancialReportTool]   ── Báo cáo tài chính & phân tích (Hybrid RRF + HF Reranker)
+       ├──► [NewsAndEventsTool]     ── Tin tức doanh nghiệp, sự kiện & cổ tức (Hybrid RRF + HF Reranker)
+       └──► [IntermarketMacroTool]  ── Chỉ số liên thị trường (Dow Jones, S&P 500, Dầu, Vàng, DXY)
        │
        ▼
 [Facts Context (Dữ liệu xác thực 100%)]
        │
        ▼
-[AI Brain - Chuốt từ & Tổng hợp]
-       ├── [Ưu tiên 1] 🤖 Local LLM: `gemma3:4b` qua Ollama (Offline, Miễn phí, Bảo mật)
-       ├── [Ưu tiên 2] ☁️ Cloud LLM: Gemini 2.5 Flash (Khi có API key)
-       └── [Ưu tiên 3] ⚡ Thuần tất định: Xuất trực tiếp bảng số liệu (Zero-LLM)
+[AI Brain - Chuốt từ & Tổng hợp (app/llm.py)]
+       ├── [Ưu tiên 1] 🤖 Local LLM: gemma3:4b qua Ollama (Offline, Miễn phí, Bảo mật)
+       ├── [Ưu tiên 2] ☁️ Cloud LLM: Gemini (mặc định gemini-3.5-flash-lite, chọn model trên UI)
+       └── [Ưu tiên 3] ⚡ Thuần tất định: Xuất trực tiếp báo cáo số liệu (Zero-LLM)
        │
        ▼
-[Streamlit UI - Phản hồi Streaming kèm Biểu đồ kỹ thuật & File đính kèm]
+[Streamlit UI - Phản hồi Streaming kèm Biểu đồ, CSV/PDF đính kèm & Trích dẫn nguồn]
 ```
 
-### Chạy Local LLM với Ollama
+## Cấu trúc project
 
-Để sử dụng mô hình nội bộ siêu tốc, không tốn chi phí và bảo mật tuyệt đối:
-```bash
-# 1. Tải và chạy mô hình gemma3:4b trên Ollama
-ollama run gemma3:4b
+```text
+app/
+├── agent.py                 # DeterministicAgent (rule-based intent router)
+├── tools.py                 # 5 deterministic tools (Snapshot, TA, Financial, News, Macro)
+├── llm.py                   # LLMBrain 3 tầng (Ollama gemma3:4b -> Gemini -> Deterministic)
+├── runtime_auth.py          # BYOK / Runtime API keys theo session (ContextVar)
+├── config.py                # Cấu hình biến môi trường & mặc định hệ thống
+├── pipeline.py              # CLI điều phối collect / index / chat / all
+├── embeddings.py            # HF Inference API embeddings (BAAI/bge-m3, 1024d)
+├── embedding_cache.py       # SQLite cache cho embeddings
+├── vector_store.py          # Qdrant vector store (Cosine)
+├── keyword_search.py        # BM25 keyword retrieval
+├── retriever.py             # Hybrid RRF (dense + BM25, tự fallback BM25)
+├── reranker.py              # HF Router API reranker (bge-reranker-v2-m3, sigmoid + fallback)
+├── context_compression.py   # Extractive context compression
+├── rag.py                   # Citation formatting & entrypoint streaming sang agent
+├── market_snapshot.py       # Đọc snapshot giá mới nhất
+├── technical_analysis.py    # Tính chỉ báo kỹ thuật từ chuỗi nến OHLCV
+├── intermarket.py           # Bối cảnh liên thị trường / vĩ mô
+├── multimodal.py            # Tìm biểu đồ TradingView, bảng CSV và PDF theo mã
+├── observability.py         # Ghi log tương tác vào chatbot_interactions.jsonl
+├── qa_suggestions.py        # Sync documents/Q&A.md sang data/processed/q&a.json
+├── streamlit_app.py         # Giao diện chatbot (multi-turn ticker resolution, streaming)
+├── ui.py                    # CSS, hero, chart & mascot components
+├── evaluate.py              # Đánh giá 8 metrics + DeepEval LLM-as-a-Judge
+├── prune_raw_runs.py        # Dọn dẹp raw artifacts cũ
+├── processing/              # Readers (PyMuPDF), structure parser, token chunker, outputs
+├── prompts/                 # System prompt templates
+└── pages/                   # 1_Dashboard.py (inventory, logs, evaluation)
 
-# 2. Khởi động ChatVNS (Agent sẽ tự động nhận diện Ollama tại localhost:11434)
-uv run python -m app.pipeline chat
+bot-collect-data/
+├── crawl_raw_data.py        # Crawler 24HMoney, Vietstock, TradingView
+├── celery_app.py            # Cấu hình Celery Beat (hourly tickers / daily market news)
+├── tasks.py                 # Celery tasks crawl & index
+├── start_scheduler.ps1      # Bật scheduler định kỳ (Windows)
+└── stop_scheduler.ps1       # Tắt scheduler
+
+documents/                   # SUMMARY.md, DATAFLOW.md, EVALUATE.md, FEATURES.md, Q&A.md
+data/                        # raw, processed, evaluation, logs
 ```
 
-## Ghi chú
+## Quick Start & Setup
 
-- **Agent tất định:** Các phép tính kỹ thuật (RSI, SMA, MACD, Bollinger Bands) được tính bằng thuật toán toán học chính xác từ chuỗi nến lịch sử, LLM hoàn toàn không tham gia vào việc suy diễn con số.
-- **Local LLM `gemma3:4b`:** Đảm nhận vai trò "bộ não văn phong" để liên kết các dữ kiện, tổng hợp và chuốt câu từ mạch lạc cho nhà đầu tư.
-- **Qdrant:** Chạy qua `docker compose up -d qdrant`
-- **Embedding model mặc định:** `BAAI/bge-m3` với vector dimension 1024.
-- **Reranker:** `BAAI/bge-reranker-v2-m3` qua Hugging Face API với cơ chế retry và auto-fallback.
+### 1. Cấu hình biến môi trường
 
-## Lộ trình gọn cho đánh giá và logs
+Sao chép `.env.example` thành `.env` và điền các khóa cần thiết:
 
-1. **Local interaction logs:** Mỗi câu hỏi gửi tới chatbot đều được ghi vào `data/logs/chatbot_interactions.jsonl`.
-2. **Dashboard:** Theo dõi số lượt hỏi, độ trễ (latency), số lượng nguồn (source count), inventory thô/đã xử lý và báo cáo đánh giá.
-3. **Offline evaluation:** Chạy `app.evaluate` để tạo báo cáo về retrieval, generation và hiệu năng.
-4. **Metrics:** Bộ metrics đã rút gọn gồm `Recall@5`, `Precision@5`, `Hit Rate@5`, `MRR`, `Faithfulness`, `Answer Relevancy`, `Numerical Accuracy`, `Citation Accuracy`.
-5. **Evaluate:** `python -m app.evaluate` tạo một report chung, trong đó DeepEval bổ sung `Faithfulness` và `Answer Relevancy` bằng LLM-as-a-Judge.
-
-## Quick start
-Bật Docker, extract source code rồi chạy các bash sau:
-
-1. Cài dependencies
 ```bash
-uv add -r requirements.txt
+cp .env.example .env
 ```
 
-2. Chạy playwright
+Các biến quan trọng:
+
+- `HF_API_KEY`: Hugging Face token (dùng cho embedding `BAAI/bge-m3` và reranker `BAAI/bge-reranker-v2-m3`).
+- `GEMINI_API_KEY`: Google Gemini API key (tùy chọn khi đã chạy Ollama).
+- `GEMINI_MODEL`: Mặc định `gemini-3.5-flash-lite` (có thể đổi trực tiếp trên UI).
+- `QDRANT_URL` / `QDRANT_COLLECTION`: Mặc định `http://localhost:6333` và `stockqa_chunks`.
+- `REQUIRE_USER_API_KEYS`: Đặt `true` nếu muốn bật chế độ BYOK (người dùng tự nhập key trên UI).
+
+### 2. Khởi chạy hạ tầng bằng Docker Compose
+
+`docker-compose.yml` gồm 3 dịch vụ: `qdrant`, `redis`, và `app`.
+
 ```bash
+# Chạy Qdrant + Redis cho phát triển local
+docker compose up -d qdrant redis
+
+# Hoặc chạy toàn bộ stack (bao gồm container Streamlit)
+docker compose up -d
+```
+
+### 3. Cài dependencies & Playwright
+
+Dự án sử dụng `uv` với Python 3.11:
+
+```bash
+uv sync
 uv run playwright install chromium
 ```
 
-3. Chạy project
-3.1. Chạy toàn bộ pipeline end-to-end: crawl data -> mở Streamlit
+*(Tùy chọn)* Cài đặt từ `requirements.txt` nếu cần bổ sung gói: `uv add -r requirements.txt`.
+
+### 4. Chạy Local LLM với Ollama (Tùy chọn)
+
 ```bash
-uv run python -m main
+ollama run gemma3:4b
 ```
 
-3.2. Chỉ mở Streamlit
+Agent sẽ tự động nhận diện Ollama tại `http://localhost:11434`.
+
+## Chạy Pipeline & Lệnh thường dùng
+
+### Chạy end-to-end
+
 ```bash
+# Chạy mặc định danh sách mã cấu hình trong main.py
+uv run python -m main
+
+# Hoặc tùy chỉnh danh sách mã
+uv run python -m app.pipeline all --tickers HPG FPT VCB --include-news --include-charts
+```
+
+### Chạy từng bước
+
+```bash
+# 1. Thu thập dữ liệu thô
+uv run python -m app.pipeline collect --tickers HPG FPT VCB --include-news --include-charts
+
+# 2. Xử lý dữ liệu, sync Q&A.md và index vào Qdrant
+uv run python -m app.pipeline index
+
+# 3. Mở giao diện Streamlit (Chatbot & Dashboard)
 uv run python -m app.pipeline chat
 ```
 
-4. Chạy evaluate
-```bash
-uv run python -m app.evaluate
-``` 
+### Lập lịch cào dữ liệu tự động (Windows)
 
-5. Lập lịch cào dữ liệu định kỳ (optional)
-```bash
+```powershell
 .\bot-collect-data\start_scheduler.ps1
 .\bot-collect-data\start_scheduler.ps1 -SkipInitialCrawl
 .\bot-collect-data\stop_scheduler.ps1
 ```
 
+### Dọn raw artifacts cũ
+
+Script chỉ tác động tới `data/raw` và giữ lại `N` phiên bản mới nhất cho từng artifact logic:
+
+```bash
+# Xem trước
+uv run python -m app.prune_raw_runs --keep 2
+
+# Lọc theo mã
+uv run python -m app.prune_raw_runs --keep 2 --scope FPT
+
+# Thực thi xóa
+uv run python -m app.prune_raw_runs --keep 2 --apply
+```
+
+## Đánh giá & Observability
+
+- **Interaction logs:** Mỗi câu hỏi được ghi vào `data/logs/chatbot_interactions.jsonl`.
+- **Dashboard:** Theo dõi số lượt hỏi, độ trễ (latency), số nguồn tham khảo, inventory raw/processed và báo cáo đánh giá.
+- **Offline evaluation (8 metrics):** `Recall@5`, `Precision@5`, `Hit Rate@5`, `MRR`, `Faithfulness`, `Answer Relevancy`, `Numerical Accuracy`, `Citation Accuracy`.
+
+```bash
+# Chạy đánh giá mặc định
+uv run python -m app.evaluate
+
+# Tùy chỉnh tham số
+uv run python -m app.evaluate --top-k 5 --repeats 3 --cases data/evaluation/eval_cases.json --eval-model gemini-2.5-flash
+```
+
+Báo cáo được xuất ra tại `data/evaluation/reports/*.json` và `data/evaluation/reports/*.md`. Nếu DeepEval gặp lỗi quota/API hoặc thiếu ground-truth số liệu/nguồn, báo cáo vẫn ghi fallback cục bộ kèm lý do trong `fallback_metrics`.
+
+## Ghi chú kỹ thuật & Triển khai
+
+- **Agent tất định:** Mọi chỉ báo kỹ thuật (`RSI`, `SMA`, `MACD`, `Bollinger Bands`) được tính bằng toán học từ chuỗi nến lịch sử; LLM chỉ đảm nhận vai trò tổng hợp và diễn đạt.
+- **Embedding:** `BAAI/bge-m3` (**1024 chiều**) qua Hugging Face Inference API, kết hợp SQLite cache (`data/processed/embedding_cache.sqlite3`) để giảm chi phí re-index.
+- **Reranker:** `BAAI/bge-reranker-v2-m3` qua Hugging Face Router API, chuẩn hóa điểm bằng `sigmoid`, có retry/backoff và auto-fallback về Hybrid RRF.
+- **CI/CD Hugging Face Space:** Workflow `.github/workflows/deploy-hf-space.yml` tự động đóng gói `app/`, `assets/`, `documents/` cùng `hf-space/` và triển khai lên Space khi push vào nhánh `main`.
+
 ## Kiến trúc tổng thể
-![Mô tả ảnh](documents/kien-truc-tong-the.png)
+
+![Kiến trúc tổng thể ChatVNS](documents/kien-truc-tong-the.png)

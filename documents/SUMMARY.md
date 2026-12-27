@@ -1,535 +1,212 @@
-# Tổng kết project ChatVNS
+# Tóm tắt Kiến trúc Hệ thống ChatVNS
 
-## 1. Dataset, tech stack và bộ tiêu chí đánh giá
+## 1. Tổng quan & Triết lý kiến trúc
 
-### Dataset
+**ChatVNS** là hệ thống chatbot hỏi đáp và phân tích dữ liệu chứng khoán Việt Nam (tập trung vào các mã như `HPG`, `FPT`, `VCB` cùng bối cảnh liên thị trường quốc tế).
 
-Dataset của project là dữ liệu tài chính/chứng khoán Việt Nam được crawl tự động theo từng mã cổ phiếu, hiện tập trung vào các mã như `HPG`, `FPT`, `VCB`.
+Hệ thống được thiết kế theo triết lý **Deterministic Single-Agent + Hybrid RAG**:
 
-Nguồn dữ liệu chính:
+- **Tách biệt sự thật khỏi ngôn ngữ:** Toàn bộ dữ liệu giá, chỉ báo kỹ thuật (`SMA20`, `SMA50`, `RSI14`, `MACD`, `Bollinger Bands`), báo cáo tài chính, tin tức và dữ liệu liên thị trường đều được trích xuất hoặc tính toán bằng logic **tất định (deterministic tools)**.
+- **LLM chỉ làm bộ não diễn đạt:** LLM không tự suy diễn con số mà chỉ tổng hợp và chuốt lại câu chữ từ tập sự thật đã xác minh (`facts_block`), giúp giảm thiểu ảo giác số liệu (hallucination) trong miền tài chính.
+- **Khả năng chịu lỗi (Graceful Fallback):** Hệ thống vẫn hoạt động khi thiếu API key hoặc dịch vụ ngoài lỗi (BM25 fallback khi thiếu HF key, Hybrid RRF fallback khi reranker lỗi, Zero-LLM deterministic report khi không có Ollama/Gemini).
 
-- Trang tổng quan cổ phiếu từ 24HMoney.
-- Tin tức và sự kiện doanh nghiệp từ 24HMoney/Vietstock.
-- Báo cáo phân tích dạng HTML/PDF.
-- Báo cáo tài chính dạng PDF hoặc tài liệu liên quan.
-- Ảnh chart TradingView.
-- CSV market snapshot/timeseries.
+---
 
-Dữ liệu được lưu theo dạng raw artifacts trong `data/raw`, gồm:
+## 2. Sơ đồ kiến trúc tổng thể
 
-- `html`
-- `text`
-- `csv`
-- `pdf`
-- `images`
-- `metadata`
+```mermaid
+flowchart TD
+    subgraph S1["1. Thu thập & Lập lịch"]
+        SRC["Nguồn dữ liệu: 24HMoney, Vietstock, TradingView, World Market"]
+        CRAWL["Crawler (bot-collect-data/crawl_raw_data.py)"]
+        SCHED["Celery Beat + Redis (hourly ticker / daily news)"]
+        RAW["data/raw (html, text, csv, pdf, images, metadata)"]
+        SRC --> CRAWL --> RAW
+        SCHED --> CRAWL
+    end
 
-Sau đó pipeline xử lý thành:
+    subgraph S2["2. Xử lý dữ liệu"]
+        PROC["app/processing (PyMuPDF, structure parser, token chunking)"]
+        PROCESSED["data/processed (text, chunks.jsonl, manifest, q&a.json)"]
+        RAW --> PROC --> PROCESSED
+    end
 
-- `data/processed/text`: text đã đọc/làm sạch.
-- `data/processed/chunks`: chunks dùng cho retrieval.
-- `data/processed/metadata`: metadata tổng hợp.
-- Qdrant collection: vector index cho dense retrieval.
+    subgraph S3["3. Indexing & Hybrid Retrieval"]
+        EMB["app/embeddings.py (HF API: BAAI/bge-m3, 1024d)"]
+        CACHE["app/embedding_cache.py (SQLite cache)"]
+        QDRANT["Qdrant Vector DB (Cosine)"]
+        BM25["app/keyword_search.py (BM25)"]
+        RRF["app/retriever.py (Hybrid RRF: 0.65/0.35, k=60)"]
+        RERANK["app/reranker.py (HF Router API: bge-reranker-v2-m3)"]
+        PROCESSED --> EMB --> QDRANT
+        EMB <--> CACHE
+        PROCESSED --> BM25
+        QDRANT --> RRF
+        BM25 --> RRF --> RERANK
+    end
 
-### Tech stack
+    subgraph S4["4. Deterministic Single-Agent & Tools"]
+        AGENT["app/agent.py (Rule-based Intent Router)"]
+        T1["MarketSnapshotTool"]
+        T2["TechnicalAnalysisTool"]
+        T3["FinancialReportTool"]
+        T4["NewsAndEventsTool"]
+        T5["IntermarketMacroTool"]
+        FACTS["Facts Context (Dữ liệu đã xác minh)"]
+        AGENT --> T1 & T2 & T3 & T4 & T5
+        RAW --> T1 & T2 & T5
+        RERANK --> T3 & T4
+        T1 & T2 & T3 & T4 & T5 --> FACTS
+    end
 
-Backend/RAG:
+    subgraph S5["5. AI Brain 3 tầng (app/llm.py)"]
+        B1["Ưu tiên 1: Local Ollama (gemma3:4b, temp=0.2)"]
+        B2["Ưu tiên 2: Gemini Cloud (google-genai)"]
+        B3["Ưu tiên 3: Zero-LLM Deterministic Fallback"]
+        FACTS --> B1 --> B2 --> B3
+    end
 
-- Python 3.11.
-- Streamlit cho UI chatbot và dashboard.
-- Qdrant làm vector database.
-- `sentence-transformers` cho embedding local.
-- Hugging Face Inference API nếu bật embedding qua API.
-- `rank-bm25` cho keyword/BM25 retrieval.
-- Gemini làm LLM trả lời.
-- DeepEval cho LLM-as-a-Judge evaluation.
-
-Data processing:
-
-- PyMuPDF để extract text từ PDF có text layer.
-- Custom structure parser/chunker trong `app/processing`.
-
-Retrieval hiện tại:
-
-- Dense retrieval bằng BGE-M3 embedding.
-- Keyword retrieval bằng BM25.
-- Hybrid score để merge candidates.
-- BGE-Reranker để rerank candidates trước khi đưa vào answer.
-- Extractive context compression để rút gọn context trước khi gọi LLM.
-
-Model chính:
-
-- Embedding model mặc định: `BAAI/bge-m3`.
-- Embedding dimension: `1024`.
-- Reranker mặc định: `BAAI/bge-reranker-v2-m3`.
-- LLM mặc định: Gemini, đọc từ `GEMINI_MODEL`.
-
-Embedding có 2 chế độ:
-
-- Local: tải/chạy `BAAI/bge-m3` qua `sentence-transformers`.
-- API: đặt `EMBEDDING_PROVIDER=hf_api` và `HF_API_KEY` để gọi Hugging Face API, tránh tải model local lần đầu.
-
-### Bộ tiêu chí đánh giá
-
-Project hiện dùng một flow evaluation duy nhất:
-
-```powershell
-.\.venv\Scripts\python.exe -m app.evaluate
+    subgraph S6["6. UI, Observability & Evaluation"]
+        UI["Streamlit Chatbot (app/streamlit_app.py)"]
+        MM["Multimodal Artifacts (app/multimodal.py)"]
+        DASH["Dashboard (app/pages/1_Dashboard.py)"]
+        LOG["Interaction Logs (chatbot_interactions.jsonl)"]
+        EVAL["Evaluation (app/evaluate.py + DeepEval)"]
+        B1 & B2 & B3 --> UI
+        RAW --> MM --> UI
+        UI --> LOG --> DASH
+        EVAL --> DASH
+    end
 ```
 
-Bộ metrics đã rút gọn còn 8 metric chính:
+---
 
-| Nhóm | Metric | Ý nghĩa |
-| --- | --- | --- |
-| Retrieval | Precision@5 | Tỷ lệ chunk liên quan trong top-5 kết quả |
-| Retrieval | Hit Rate@5 | Tỷ lệ câu hỏi có ít nhất một kết quả liên quan trong top-5 |
-| Retrieval | Recall@5 | Tỷ lệ expected evidence xuất hiện trong top-5 chunks |
-| Retrieval | MRR | Thứ hạng của chunk liên quan đầu tiên |
-| Generation | Faithfulness | Câu trả lời có được hỗ trợ bởi context hay không |
-| Generation | Answer Relevancy | Câu trả lời có đúng trọng tâm câu hỏi hay không |
-| Finance | Numerical Accuracy | Số liệu trong answer có khớp reference không |
-| Finance | Citation Accuracy | Source/citation có khớp reference không |
+## 3. Chi tiết các tầng kiến trúc & Module chính
 
-Kết quả chạy gần nhất trong `data/evaluation/reports/evaluation_report_20260601T101548Z.json`:
+### 3.1. Thu thập & Lập lịch (`bot-collect-data/`)
 
-| Metric | Kết quả |
+- **`crawl_raw_data.py`**: Thu thập dữ liệu đa định dạng (HTML, text dump, CSV bảng/timeseries, PDF báo cáo phân tích/tài chính, ảnh chụp chart TradingView qua Playwright, metadata JSON) lưu vào `data/raw/`.
+- **`celery_app.py` & `tasks.py`**: Lập lịch crawl và index tự động qua **Celery + Redis** (`Asia/Ho_Chi_Minh`):
+  - `crawl_default_tickers_and_index`: chạy mỗi **1 giờ**.
+  - `crawl_market_news_and_index`: chạy mỗi **1 ngày**.
+- **`app/prune_raw_runs.py`**: Công cụ dọn dẹp các phiên bản artifact raw cũ, giữ lại `N` bản mới nhất cho từng loại tài liệu.
+
+### 3.2. Xử lý dữ liệu (`app/processing/`)
+
+- **`documents.py`**: Quét `data/raw`, chuẩn hóa thành `RawDocument` và gắn metadata (`url`, `artifact_path`, `source`). Bỏ qua `.html` nếu đã có `.txt` dump tương ứng.
+- **`readers.py`**: Đọc nội dung theo định dạng — CSV thành bảng text, PDF có text layer bằng **PyMuPDF (`fitz`)**, ảnh rời tạo placeholder text.
+- **`structures.py`**: Phân tích cấu trúc văn bản thành các block (`heading`, `table`, `widget`, `paragraph`).
+- **`chunking.py`**: Cắt block theo token budget (`CHUNK_SIZE=1200`, `CHUNK_OVERLAP=180`), bảo toàn `structure_type`, `heading_path` và metadata nguồn.
+- **`outputs.py` & `app/qa_suggestions.py`**: Ghi `data/processed/text`, `chunks/{ticker}/chunks.jsonl`, `metadata/manifest.json` và đồng bộ `documents/Q&A.md` sang `data/processed/q&a.json`.
+
+### 3.3. Indexing & Hybrid Retrieval
+
+- **`app/embeddings.py`**: Chỉ sử dụng API qua `huggingface_hub.InferenceClient` (provider `hf_api`, đã tắt local embedding), mặc định `BAAI/bge-m3` (**1024 chiều**), có retry/backoff, mean pooling và L2-normalize.
+- **`app/embedding_cache.py`**: Cache embedding cục bộ bằng **SQLite** (`data/processed/embedding_cache.sqlite3`) theo khóa SHA-256 `(provider, model, dim, api_url, text)` để giảm chi phí gọi API khi re-index.
+- **`app/vector_store.py`**: Quản lý Qdrant collection (`stockqa_chunks`, `Distance.COSINE`), upsert theo batch, hỗ trợ filter theo `ticker` và chuẩn hóa scope `market`.
+- **`app/keyword_search.py`**: Truy xuất từ khóa bằng BM25 từ processed chunks.
+- **`app/retriever.py`**: **Hybrid Retrieval** kết hợp Dense (Qdrant) và BM25 bằng **Reciprocal Rank Fusion (RRF)** với trọng số `dense=0.65`, `keyword=0.35`, `rrf_k=60`. Tự động fallback sang BM25 khi thiếu `HF_API_KEY` hoặc Qdrant lỗi.
+- **`app/reranker.py`**: Gọi **Hugging Face Router API** (`BAAI/bge-reranker-v2-m3`), chuẩn hóa điểm bằng `sigmoid`, có retry/backoff và auto-fallback về thứ hạng Hybrid RRF khi thiếu key hoặc API không khả dụng.
+- **`app/context_compression.py`**: Nén ngữ cảnh dạng extractive theo độ liên quan câu/số liệu (được dùng trong helper RAG `app/rag.py`).
+
+### 3.4. Deterministic Single-Agent & Tools
+
+- **`app/agent.py` (`DeterministicAgent`)**: Điểm điều phối chính khi trả lời câu hỏi (gọi từ `answer_question_stream` trong `app/rag.py`). Phân loại intent bằng rule tất định thành 6 nhóm: `technical`, `macro`, `financial`, `news`, `snapshot`, `summary`.
+- **`app/tools.py`**: 5 công cụ tất định thu thập sự thật và nguồn trích dẫn:
+  1. `MarketSnapshotTool` (`app/market_snapshot.py`): Giá hiện tại, biến động, trần/sàn/tham chiếu, khối lượng, giao dịch khối ngoại từ CSV snapshot mới nhất.
+  2. `TechnicalAnalysisTool` (`app/technical_analysis.py`): Tính toán toán học từ chuỗi nến OHLCV (`SMA20`, `SMA50`, `RSI14`, `MACD`, `Bollinger Bands`).
+  3. `FinancialReportTool`: Truy xuất chunk báo cáo tài chính/phân tích qua `hybrid_retrieve`.
+  4. `NewsAndEventsTool`: Truy xuất tin tức doanh nghiệp, sự kiện và cổ tức qua `hybrid_retrieve`.
+  5. `IntermarketMacroTool` (`app/intermarket.py`): Tra cứu bối cảnh liên thị trường/vĩ mô (Dow Jones, S&P 500, Dầu, Vàng, DXY).
+- **`app/rag.py`**: Giữ các hàm chuẩn hóa citation (`format_answer_citations`, `friendly_source_label`), helper RAG context và ủy quyền luồng streaming sang `DeterministicAgent`.
+
+### 3.5. AI Brain 3 tầng & Runtime Auth
+
+- **`app/llm.py` (`LLMBrain`)**: Hỗ trợ chế độ `auto`, `ollama`, `gemini`, `deterministic`:
+  1. **Ưu tiên 1 — Local Ollama:** Gọi `gemma3:4b` tại `http://localhost:11434` (`temperature=0.2`, streaming).
+  2. **Ưu tiên 2 — Gemini Cloud:** Gọi qua `google-genai` (mặc định `GEMINI_MODEL=gemini-3.5-flash-lite`, hỗ trợ đổi model từ UI).
+  3. **Ưu tiên 3 — Deterministic Fallback:** Xuất báo cáo có cấu trúc trực tiếp từ `ToolResult` khi không có LLM khả dụng.
+- **`app/runtime_auth.py`**: Quản lý BYOK (Bring Your Own Key) bằng `ContextVar` cho từng session (`GEMINI_API_KEY`, `HF_API_KEY`, `GEMINI_MODEL`), hỗ trợ khóa `REQUIRE_USER_API_KEYS=true` khi triển khai công khai.
+
+### 3.6. Giao diện, Observability & Evaluation
+
+- **`app/streamlit_app.py`**: Giao diện chatbot streaming, hỗ trợ **multi-turn ticker resolution** (kế thừa mã cổ phiếu từ lịch sử hội thoại), sidebar câu hỏi gợi ý và chọn backend AI / nhập API key.
+- **`app/multimodal.py` & `app/ui.py`**: Hiển thị trực tiếp biểu đồ TradingView, bảng CSV và tệp PDF liên quan kèm liên kết nguồn gốc và cảnh báo miễn trừ trách nhiệm.
+- **`app/pages/1_Dashboard.py` & `app/observability.py`**: Ghi log mọi tương tác vào `data/logs/chatbot_interactions.jsonl`; hiển thị inventory dữ liệu raw/processed, latency, source count và kết quả đánh giá.
+- **`app/evaluate.py`**: Chạy đánh giá end-to-end 8 metrics (Retrieval, Generation, Finance, Performance) và xuất báo cáo JSON/Markdown vào `data/evaluation/reports/`.
+- **`app/pipeline.py`**: CLI điều phối `collect`, `index`, `chat` và `all`.
+
+---
+
+## 4. Luồng xử lý chính
+
+### Luồng Offline (Indexing Pipeline)
+
+```text
+python -m app.pipeline all
+  -> Start Qdrant (Docker Compose)
+  -> Crawl raw data (24HMoney / Vietstock / TradingView) -> data/raw/
+  -> Sync documents/Q&A.md -> data/processed/q&a.json
+  -> Parse (PyMuPDF + structure parser) & token chunking -> data/processed/chunks/
+  -> Embed qua HF API (BAAI/bge-m3, SQLite cache) -> Upsert Qdrant
+```
+
+### Luồng Online (Query Flow)
+
+```text
+User Question (Streamlit)
+  -> Resolve ticker (trực tiếp hoặc từ lịch sử hội thoại)
+  -> DeterministicAgent.classify_intent()
+  -> Chạy các Tools tất định (Snapshot / TA / Financial / News / Macro)
+     └─ Financial & News gọi hybrid_retrieve (Qdrant + BM25 -> RRF -> HF Reranker)
+  -> Gom facts_block + unique_sources
+  -> LLMBrain.stream_polish() (Ollama gemma3:4b -> Gemini Cloud -> Deterministic Fallback)
+  -> Stream câu trả lời + format citations + hiển thị biểu đồ/CSV/PDF + ghi interaction log
+```
+
+---
+
+## 5. Tech Stack & Hạ tầng triển khai
+
+| Lớp | Công nghệ chính |
 | --- | --- |
-| Recall@5 | 1.0 |
-| MRR | 1.0 |
-| Faithfulness | 0.893 |
-| Answer Relevancy | 0.883 |
-| Numerical Accuracy | 1.0 |
-| Citation Accuracy | 1.0 |
-
-Lưu ý: run này có fallback vì Gemini/DeepEval bị quota `429 RESOURCE_EXHAUSTED`, và eval cases hiện tại là auto-generated nên chưa có đủ `expected_numbers`, `expected_source_keywords`, `expected_chunks`. Vì vậy kết quả nên được xem là smoke test cho pipeline, chưa phải benchmark chất lượng cuối cùng.
-
-## 2. Pipeline và code
-
-### Pipeline tổng thể
-
-Luồng xử lý chính:
-
-```text
-Collect raw data
--> Read/parse raw artifacts
--> Clean text
--> Parse structure blocks
--> Chunk theo token
--> Embed chunks bằng BGE-M3
--> Upsert vào Qdrant
--> Hybrid retrieval: dense + BM25
--> Rerank bằng BGE-Reranker
--> Extractive context compression
--> Prompt Gemini
--> Trả lời kèm sources
--> Log interaction + dashboard/evaluation
-```
-
-### Các module chính
-
-Collector:
-
-- `bot-collect-data/crawl_raw_data.py`: crawl HTML/text/CSV/PDF/image/metadata.
-
-Pipeline:
-
-- `app/pipeline.py`: điều phối collect, process, index, launch Streamlit.
-
-Processing:
-
-- `app/processing/documents.py`: load raw artifacts thành `RawDocument`.
-- `app/processing/readers.py`: đọc CSV/PDF/text/image. PDF dùng PyMuPDF để extract text.
-- `app/processing/structures.py`: suy đoán block/table/widget structure.
-- `app/processing/chunking.py`: chunk theo token, giữ metadata.
-- `app/processing/outputs.py`: ghi processed text/chunks/metadata.
-
-Embedding/index:
-
-- `app/embeddings.py`: embedding bằng local BGE-M3 hoặc Hugging Face API.
-- `app/vector_store.py`: tạo/rebuild Qdrant collection, upsert vectors, dense retrieve.
-
-Retrieval:
-
-- `app/keyword_search.py`: BM25 keyword retrieval.
-- `app/retriever.py`: hybrid dense + BM25, merge candidates.
-- `app/reranker.py`: BGE-Reranker rerank candidates.
-
-Answer generation:
-
-- `app/context_compression.py`: extractive context compression.
-- `app/rag.py`: build prompt, gọi Gemini, trả answer + sources.
-- `app/prompts/rag_system.md`: system prompt yêu cầu chỉ trả lời dựa trên context.
-- `app/market_snapshot.py`: ưu tiên market snapshot cho câu hỏi giá hiện tại/khối lượng.
-- `app/technical_analysis.py`: bổ sung technical context nếu câu hỏi liên quan kỹ thuật.
-
-UI/observability:
-
-- `app/streamlit_app.py`: giao diện chatbot.
-- `app/pages/1_Dashboard.py`: dashboard inventory, logs, evaluation.
-- `app/observability.py`: log interactions.
-
-Evaluation:
-
-- `app/evaluate.py`: chạy retrieval/generation/finance/performance evaluation và xuất JSON/Markdown report.
-
-### Các kỹ thuật xử lý code đặc biệt
-
-1. Đọc PDF bằng PyMuPDF thay cho `pypdf`.
-
-   File: `app/processing/readers.py`
-
-   ```python
-   def read_pdf_text(path: Path) -> str:
-       try:
-           import fitz
-
-           document = fitz.open(str(path))
-           try:
-               text = "\n".join(page.get_text("text") or "" for page in document)
-           finally:
-               document.close()
-       except Exception as exc:
-           return f"[PDF artifact without extracted text] {path.name} | pymupdf_error={exc}"
-       if text.strip():
-           return text
-       return f"[PDF artifact without extracted text] {path.name}"
-   ```
-
-   Ý nghĩa: PDF có text layer được extract trực tiếp bằng PyMuPDF. Project hiện không dùng OCR, nên PDF scan/ảnh không có text layer sẽ không trích được chữ.
-
-2. Structure-aware token chunking.
-
-   File: `app/processing/chunking.py`
-
-   ```python
-   def split_block_by_tokens(block: StructureBlock, max_tokens: int, overlap: int) -> list[StructureBlock]:
-       tokens = tokenize(block.text)
-       if len(tokens) <= max_tokens:
-           return [block]
-
-       blocks = []
-       start = 0
-       part_index = 0
-       while start < len(tokens):
-           end = min(start + max_tokens, len(tokens))
-           text = detokenize(tokens[start:end])
-           blocks.append(
-               StructureBlock(
-                   text=text,
-                   structure_type=block.structure_type,
-                   heading_path=block.heading_path,
-                   metadata={**block.metadata, "split_part": part_index},
-               )
-           )
-           if end >= len(tokens):
-               break
-           start = max(end - overlap, start + 1)
-           part_index += 1
-       return blocks
-   ```
-
-   Ý nghĩa: block dài được cắt theo token budget nhưng vẫn giữ `structure_type`, `heading_path` và metadata. Điều này tốt hơn cắt phẳng toàn bộ text.
-
-3. Gom nhiều block nhỏ thành một chunk có metadata.
-
-   File: `app/processing/chunking.py`
-
-   ```python
-   def flush() -> None:
-       text = "\n\n".join(block.text for block in current_blocks)
-       structure_types = [block.structure_type for block in current_blocks]
-       heading_path = current_blocks[-1].heading_path
-       metadata = {
-           "structure_types": structure_types,
-           "primary_structure_type": structure_types[0],
-           "block_count": len(current_blocks),
-           "block_metadata": [block.metadata for block in current_blocks],
-       }
-       chunks.append((text, structure_types[0], heading_path, token_count(text), metadata))
-   ```
-
-   Ý nghĩa: chunk không chỉ có text mà còn biết nó đến từ heading/table/widget/paragraph nào. Metadata này đi tiếp vào Qdrant payload.
-
-4. BGE-M3 embedding local hoặc Hugging Face API.
-
-   File: `app/embeddings.py`
-
-   ```python
-   def encode(self, texts: list[str]) -> list[list[float]]:
-       if self.provider == "hf_api":
-           return self._api_embedding(texts)
-       if self._model is not None:
-           vectors = self._model.encode(texts, normalize_embeddings=True)
-           return [vector.tolist() for vector in vectors]
-       return [self._hash_embedding(text) for text in texts]
-   ```
-
-   Ý nghĩa: mặc định có thể chạy local bằng `sentence-transformers`; nếu bật `EMBEDDING_PROVIDER=hf_api` thì gọi API để tránh tải BGE-M3 local lần đầu.
-
-5. Validate và normalize embedding từ API.
-
-   File: `app/embeddings.py`
-
-   ```python
-   vectors = self._coerce_api_vectors(payload, expected_count=len(texts))
-   return [self._normalize_vector(vector) for vector in vectors]
-   ```
-
-   Ý nghĩa: API embedding có thể trả về vector hoặc token vectors. Code ép shape về đúng số lượng embeddings, fit dimension 1024 và normalize trước khi upsert Qdrant.
-
-6. Hybrid retrieval dense + BM25 bằng RRF.
-
-   File: `app/retriever.py`
-
-   ```python
-   dense_hits = dense_retrieve(query, top_k=dense_limit, ticker=ticker)
-   keyword_hits = keyword_search(query, top_k=keyword_limit, ticker=ticker)
-
-   for rank, hit in enumerate(dense_hits, start=1):
-       merged[hit.id] = hit
-       scores[hit.id] = scores.get(hit.id, 0.0) + dense_weight / (rrf_k + rank)
-
-   for rank, hit in enumerate(keyword_hits, start=1):
-       merged.setdefault(hit.id, hit)
-       scores[hit.id] = scores.get(hit.id, 0.0) + keyword_weight / (rrf_k + rank)
-   ```
-
-   Ý nghĩa: dense retrieval bắt ngữ nghĩa, BM25 giữ keyword/số liệu/ticker. Hai nguồn được merge bằng Reciprocal Rank Fusion, tức ưu tiên tài liệu có rank cao ở từng nguồn thay vì phụ thuộc trực tiếp vào raw score khác thang đo.
-
-7. BGE-Reranker sau hybrid retrieval.
-
-   File: `app/reranker.py`
-
-   ```python
-   pairs = [(query, chunk.text) for chunk in chunks]
-   raw_scores = self._model.predict(pairs, batch_size=RERANK_BATCH_SIZE)
-   ranked = sorted(
-       zip(chunks, [float(score) for score in raw_scores]),
-       key=lambda item: item[1],
-       reverse=True,
-   )
-   ```
-
-   Ý nghĩa: hybrid retrieval lấy candidates rộng, còn BGE-Reranker sắp xếp lại candidates theo mức liên quan query-document chính xác hơn.
-
-8. Extractive context compression.
-
-   File: `app/context_compression.py`
-
-   ```python
-   ranked = sorted(
-       enumerate(sentences),
-       key=lambda item: sentence_score(item[1], query_tokens, chunk.ticker),
-       reverse=True,
-   )
-   selected_indexes = sorted(
-       index
-       for index, sentence in ranked[:CONTEXT_MAX_SENTENCES_PER_CHUNK]
-       if sentence_score(sentence, query_tokens, chunk.ticker) > 0
-   )
-   ```
-
-   Ý nghĩa: trước khi gọi Gemini, mỗi chunk được rút còn các câu liên quan nhất với query/ticker/từ khóa tài chính/số liệu. Đây là compression kiểu extractive, an toàn hơn LLM summarization vì không tự viết lại số.
-
-9. Build prompt chỉ từ context đã nén và metadata nguồn.
-
-   File: `app/rag.py`
-
-   ```python
-   blocks.append(
-       "\n".join(
-           [
-               f"[{index}] ticker={chunk.ticker} modality={chunk.modality} structure={chunk.structure_type} score={chunk.score:.4f}",
-               f"source={chunk.source_path}",
-               f"heading={' > '.join(chunk.heading_path)}",
-               compress_chunk_text(question, chunk),
-           ]
-       )
-   )
-   ```
-
-   Ý nghĩa: prompt vẫn có citation metadata (`source`, `heading`, `ticker`) nhưng phần text được nén để giảm nhiễu và giảm token.
-
-10. Evaluation fallback khi DeepEval/quota/reference thiếu.
-
-    File: `app/evaluate.py`
-
-    ```python
-    fallback_scores = {
-        "faithfulness": round(context_grounding_score(str(result.get("answer", "")), retrieval_chunks), 3),
-        "answer_relevancy": round(
-            lexical_answer_relevancy_score(case["question"], str(result.get("answer", ""))),
-            3,
-        ),
-    }
-    ```
-
-    Ý nghĩa: nếu DeepEval lỗi quota/API, dashboard vẫn có số theo heuristic fallback và ghi lý do trong `fallback_metrics`, tránh report bị trống.
-
-### Các điểm đã cải thiện
-
-- Đổi embedding sang BGE-M3.
-- Có thể gọi embedding qua Hugging Face API để tránh tải model local.
-- Thêm BGE-Reranker.
-- Chuyển đọc PDF sang PyMuPDF.
-- Thêm extractive context compression cho answer chính.
-- Rút gọn evaluation thành một lệnh duy nhất.
-- Dashboard hiển thị một bộ metrics thống nhất.
-
-## 3. Prompt cho ChatGPT tạo hình kiến trúc tổng thể
-
-Dùng prompt sau để tạo hình kiến trúc hệ thống:
-
-```text
-Create a clean architecture diagram for a Vietnamese stock RAG chatbot named ChatVNS.
-
-Style:
-- Professional software architecture diagram.
-- White or light background.
-- Clear boxes and arrows.
-- Use Vietnamese labels.
-- Avoid decorative illustrations.
-
-Main flow:
-1. Data Sources:
-   - 24HMoney stock overview
-   - Vietstock news/events
-   - Analyst reports HTML/PDF
-   - Financial statements PDF
-   - TradingView chart screenshots
-   - CSV market snapshots
-
-2. Raw Data Storage:
-   - data/raw/html
-   - data/raw/text
-   - data/raw/csv
-   - data/raw/pdf
-   - data/raw/images
-   - data/raw/metadata
-
-3. Processing Pipeline:
-   - Read raw artifacts
-   - PDF text extraction with PyMuPDF
-   - Clean text
-   - Structure parsing
-   - Token-based chunking
-   - Write processed chunks and metadata
-
-4. Indexing:
-   - BGE-M3 embedding, dimension 1024
-   - Qdrant vector database
-   - BM25 keyword index from processed chunks
-
-5. Retrieval:
-   - Dense retrieval from Qdrant
-   - BM25 keyword retrieval
-   - Hybrid candidate merge
-   - BGE-Reranker reranking
-   - Extractive context compression
-
-6. Answer Generation:
-   - Gemini LLM
-   - RAG system prompt
-   - Market snapshot guard for current price questions
-   - Answer with citations/sources
-
-7. UI and Monitoring:
-   - Streamlit Chatbot
-   - Dashboard
-   - Interaction logs
-   - Evaluation reports
-
-8. Evaluation:
-   - Recall@5
-   - Precision@5
-   - Hit Rate@5
-   - MRR
-   - Faithfulness
-   - Answer Relevancy
-   - Numerical Accuracy
-   - Citation Accuracy
-
-Show arrows from data sources to raw storage, processing, indexing, retrieval, generation, UI, and evaluation.
-Emphasize that the system is a finance-focused RAG pipeline with source-grounded answers.
-```
-
-## 4. Khó khăn
-
-### 4.1. Dataset có vấn đề gì không? Đã xử lý như thế nào?
-
-Có. Dataset có một số vấn đề đặc thù:
-
-1. Dữ liệu đến từ nhiều nguồn và nhiều format.
-
-   Cùng một mã cổ phiếu có HTML, PDF, CSV, ảnh chart, metadata. Cách xử lý là chuẩn hóa thành `RawDocument`, sau đó parse/chunk theo cùng một schema.
-
-2. PDF có thể có text layer hoặc là scan/ảnh.
-
-   Project hiện dùng PyMuPDF để extract text từ PDF có text layer. PDF scan/ảnh không có text layer sẽ không trích được chữ vì project đã bỏ OCR.
-
-3. Ảnh chart chưa có text thật.
-
-   Ảnh TradingView hiện vẫn được lưu để hiển thị/truy vết, nhưng chưa image embedding và không OCR ảnh rời. Với ảnh, pipeline hiện tạo placeholder text.
-
-4. HTML web có nhiều nhiễu.
-
-   Trang crawl có script, menu, layout, quảng cáo hoặc text không liên quan. Pipeline xử lý bằng clean text, structure parser, chunking theo block và metadata.
-
-5. Dữ liệu tài chính có nhiều số liệu dễ nhầm.
-
-   Project thêm market snapshot guard để câu hỏi giá hiện tại ưu tiên snapshot, tránh nhầm với giá mục tiêu trong báo cáo phân tích.
-
-6. Eval cases hiện còn yếu.
-
-   `eval_cases.json` hiện là auto-generated starter cases, thiếu `expected_numbers`, `expected_source_keywords`, `expected_chunks`. Vì vậy evaluation hiện là smoke test, chưa phải benchmark cuối cùng.
-
-### 4.2. Còn những hạn chế nào?
-
-Các hạn chế hiện tại:
-
-1. PDF scan không có text layer chưa được đọc nội dung chữ.
-
-   Vì project đã bỏ OCR, PyMuPDF chỉ extract được text layer có sẵn trong PDF.
-
-2. Ảnh rời chưa image embedding.
-
-   Chart screenshot vẫn chủ yếu để UI hiển thị, chưa đưa tín hiệu hình ảnh thật vào retrieval.
-
-3. BGE-M3 và BGE-Reranker có thể cần tải model local.
-
-   Có thể dùng `EMBEDDING_PROVIDER=hf_api` cho embedding, nhưng reranker hiện vẫn chạy local qua `CrossEncoder`.
-
-4. Context compression là extractive, chưa semantic compression.
-
-   Cách hiện tại an toàn vì không tự viết lại số liệu, nhưng có thể bỏ sót câu quan trọng nếu câu không overlap nhiều với query.
-
-5. Hallucination protection chưa hoàn chỉnh.
-
-   Project đã có prompt guard, source grounding, market snapshot guard, rerank, context compression và evaluation faithfulness. Tuy nhiên chưa có runtime validator chặt để kiểm tra từng số liệu/claim trong answer trước khi trả về.
-
-6. Evaluation còn phụ thuộc quota DeepEval/Gemini.
-
-   Khi quota lỗi, report dùng fallback cục bộ. Điều này giúp dashboard không trống, nhưng điểm fallback không thay thế hoàn toàn LLM-as-a-Judge.
-
-7. Cần rebuild index khi đổi embedding model/dimension.
-
-   Vì BGE-M3 dùng vector dimension 1024, Qdrant collection cũ 384 chiều phải được rebuild bằng:
-
-   ```powershell
-   .\.venv\Scripts\python.exe -m app.pipeline index
-   ```
-
-8. Dataset hiện chưa đủ reference ground truth.
-
-   Để đánh giá nghiêm túc hơn, cần bổ sung eval cases có:
-
-   - `expected_chunks`
-   - `expected_numbers`
-   - `expected_source_keywords`
-   - `expected_output`
-
-## Kết luận ngắn
-
-ChatVNS hiện là một hệ thống RAG cho chứng khoán Việt Nam với pipeline khá đầy đủ: crawl dữ liệu tài chính, xử lý đa định dạng, đọc PDF bằng PyMuPDF, chunking, BGE-M3 embedding, Qdrant, hybrid retrieval, BGE-Reranker, context compression, Gemini answer và dashboard/evaluation.
-
-Điểm mạnh hiện tại là kiến trúc có đủ các lớp chính của một RAG thực tế. Điểm cần cải thiện tiếp theo là ground-truth eval cases, image understanding cho ảnh chart/PDF scan, và hallucination validator ở runtime.
+| Ngôn ngữ & Runtime | Python 3.11, `uv` |
+| UI & Dashboard | Streamlit, `streamlit-extras` |
+| Thu thập & Lập lịch | Playwright (Chromium), Celery, Redis 7 |
+| Xử lý dữ liệu | PyMuPDF (`fitz`), custom structure parser & token chunker |
+| Vector DB & Search | Qdrant (`v1.12.1`, Cosine), `rank-bm25` |
+| Embedding & Reranker | HF Inference API (`BAAI/bge-m3` 1024d), SQLite cache, HF Router API (`BAAI/bge-reranker-v2-m3`) |
+| LLM & Agent | Deterministic Single-Agent, Ollama (`gemma3:4b`), Google Gemini (`google-genai`) |
+| Đánh giá | `app/evaluate.py`, DeepEval (LLM-as-a-Judge) |
+| Triển khai | Docker Compose (`qdrant`, `redis`, `app`), GitHub Actions -> Hugging Face Spaces |
+
+- **Triển khai cục bộ (`docker-compose.yml`):** Gồm 3 dịch vụ `qdrant` (6333/6334), `redis` (6379) và `app` (8501), mount `./data:/workspace/data`.
+- **CI/CD (`.github/workflows/deploy-hf-space.yml`):** Tự động đóng gói `app/`, `assets/`, `documents/` cùng `hf-space/` và đẩy lên Hugging Face Space khi push vào nhánh `main`.
+
+---
+
+## 6. Đánh giá hệ thống & Hạn chế hiện tại
+
+### Kết quả đánh giá gần nhất
+
+Nguồn: `data/evaluation/reports/evaluation_report_20260619T134817Z.md` (`top_k=5`, `9` strict cases, DeepEval model `gemini-2.5-flash`).
+
+| Nhóm | Metric | Giá trị | Ghi chú |
+| --- | --- | --- | --- |
+| Retrieval | MRR | `1.0` | Thứ hạng chunk đúng đầu tiên |
+| Retrieval | Recall@5 | `0.611` | Tỷ lệ evidence kỳ vọng trong top-5 |
+| Retrieval | Precision@5 | `0.667` | Tỷ lệ chunk liên quan trong top-5 |
+| Retrieval | Hit Rate@5 | `0.778` | Tỷ lệ câu hỏi có ít nhất 1 hit đúng |
+| Generation | Faithfulness | `0.774` | Mức độ bám sát context (DeepEval) |
+| Generation | Answer Relevancy | `0.674` | Mức độ đúng trọng tâm (DeepEval) |
+| Finance | Citation Accuracy | `0.889` | Trên 9 cases |
+| Finance | Numerical Accuracy | `0.5` | Mới đo trên 1 case có reference số liệu |
+| Performance | Retrieval P95 / Answer P95 | `50.77s` / `82.45s` | `0` failures; artifact lookup P95 `38.75ms` |
+
+### Hạn chế hiện tại & Hướng cải thiện
+
+1. **Chưa OCR PDF scan và chưa có image embedding:** PyMuPDF chỉ trích xuất được text layer có sẵn; ảnh chart TradingView hiện dùng để hiển thị trực quan trên UI và lưu placeholder text trong index.
+2. **Độ trễ phụ thuộc API bên ngoài:** Embedding và reranker đều gọi Hugging Face API; độ trễ P95 ở lần chạy eval gần nhất còn cao (`~50.8s` retrieval, `~82.5s` answer). Cần tối ưu timeout/batch hoặc cache thêm ở tầng truy vấn.
+3. **Bộ eval ground-truth còn nhỏ:** Mới có `9` strict cases và chỉ `1` case có kiểm tra `expected_numbers`. Cần mở rộng bộ test cho đủ 3 mã và các câu hỏi vĩ mô/so sánh.
+4. **Chưa có runtime numerical verifier sau bước LLM polish:** Dù dữ liệu đầu vào đã được xác thực 100% bởi deterministic tools, hệ thống chưa có bộ kiểm tra đối chiếu tự động từng con số trong output của LLM trước khi trả về người dùng.
+5. **Trùng lặp nguồn khi crawl nhiều mốc thời gian:** Nhiều bản PDF giống nhau ở các timestamp khác nhau cùng xuất hiện trong top-k retrieval (thấy rõ ở báo cáo eval `2026-06-19`), cần dedup theo nội dung hoặc ưu tiên bản mới nhất khi index.

@@ -30,8 +30,13 @@ app/__pycache__/
 bot-collect-data/__pycache__/
 bot-collect-data/celerybeat-schedule*
 
-# Hugging Face deployment artifacts
-hf-space/
+# Hugging Face deployment artifacts (keep Space config files tracked for CI auto-deploy)
+hf-space/*
+!hf-space/Dockerfile
+!hf-space/hf_bootstrap.py
+!hf-space/requirements.txt
+!hf-space/.dockerignore
+!hf-space/README.md
 prepare_hf_space.ps1
 
 # IDE & OS files

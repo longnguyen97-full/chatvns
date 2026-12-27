@@ -1,0 +1,77 @@
+name: Deploy to Hugging Face Space
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "app/**"
+      - "assets/**"
+      - "documents/**"
+      - "hf-space/**"
+      - ".github/workflows/deploy-hf-space.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-hf-space
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Validate HF_TOKEN secret
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          if [ -z "$HF_TOKEN" ]; then
+            echo "::error::Missing HF_TOKEN secret. Add a Hugging Face Write access token in GitHub Settings -> Secrets and variables -> Actions."
+            exit 1
+          fi
+
+      - name: Install huggingface_hub
+        run: pip install --no-cache-dir "huggingface_hub>=0.34.0"
+
+      - name: Assemble Hugging Face Space bundle
+        run: |
+          for dir in app assets documents; do
+            rm -rf "hf-space/$dir"
+            cp -r "$dir" "hf-space/$dir"
+          done
+          find hf-space -type d -name "__pycache__" -prune -exec rm -rf {} +
+          find hf-space -type f -name "*.pyc" -delete
+
+      - name: Upload bundle to Hugging Face Space
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          HF_SPACE_ID: ${{ vars.HF_SPACE_ID }}
+        run: |
+          python - <<'PY'
+          import os
+          from huggingface_hub import HfApi
+
+          repo_id = (os.environ.get("HF_SPACE_ID") or "").strip() or "liamxdev/chatvns"
+          sha_short = os.environ["GITHUB_SHA"][:7]
+
+          api = HfApi(token=os.environ["HF_TOKEN"])
+          api.upload_folder(
+              folder_path="hf-space",
+              repo_id=repo_id,
+              repo_type="space",
+              commit_message=f"chore: deploy from GitHub {sha_short}",
+              ignore_patterns=["**/__pycache__/**", "*.pyc", ".git/**", "data/**"],
+              delete_patterns=["app/**", "assets/**", "documents/**"],
+          )
+          print(f"Deployed hf-space bundle to https://huggingface.co/spaces/{repo_id} ({sha_short})")
+          PY

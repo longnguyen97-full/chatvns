@@ -23,14 +23,23 @@ Demo cung cấp:
 
 ```text
 app
+├── agent.py                 # Single-Agent tất định (Deterministic Agent)
+├── tools.py                 # Bộ công cụ tất định (Snapshot, TA, Tài chính, Tin tức, Vĩ mô)
+├── llm.py                   # Bộ não suy luận & chuốt từ (Local Ollama gemma3:4b + Gemini fallback)
 ├── pipeline.py
-├── processing
-│   └── vector_store.py
+├── vector_store.py
 ├── retriever.py
+├── reranker.py
+├── embeddings.py
 ├── rag.py
+├── market_snapshot.py
+├── technical_analysis.py
 ├── streamlit_app.py
 ├── evaluate.py
-└── prune_raw_runs.py
+├── prune_raw_runs.py
+├── processing/
+├── prompts/
+└── pages/
 
 bot-collect-data
 └── crawl_raw_data.py
@@ -72,7 +81,7 @@ uv run playwright install chromium
 Collect raw data:
 
 ```bash
-uv run python -m app.pipeline collect --tickers tickers --include-news --include-charts
+uv run python -m app.pipeline collect --tickers HPG FPT VCB --include-news --include-charts
 ```
 
 Xử lý raw data và index vào Qdrant:
@@ -96,7 +105,7 @@ Website Streamlit có 2 page:
 Chạy end-to-end:
 
 ```bash
-uv run python -m app.pipeline all --tickers tickers --include-news --include-charts
+uv run python -m app.pipeline all --tickers HPG FPT VCB --include-news --include-charts
 ```
 
 Khi chạy `index` hoặc `all`, pipeline sẽ sync `documents/Q&A.md` sang `data/processed/q&a.json` để Streamlit hiển thị sidebar questions.
@@ -166,15 +175,53 @@ Thực sự xóa file:
 
 Script này chỉ tác động tới `data/raw` và giữ lại `N` phiên bản mới nhất cho từng artifact logic như `stock_overview`, `ticker_news`, `analysis_report_detail_01`...
 
+## Kiến trúc Single-Agent Tất Định & Local LLM Brain
+
+Hệ thống được thiết kế theo triết lý **Deterministic Single-Agent** nhằm triệt tiêu hoàn toàn rủi ro bịa đặt số liệu (hallucination) trong lĩnh vực tài chính chứng khoán:
+
+```text
+[Người dùng hỏi] 
+       │
+       ▼
+[Deterministic Agent] ── Bóc tách Intent & Mã CK (Deterministic Rule-based)
+       │
+       ├──► [MarketSnapshotTool]    ── Trích xuất giá hiện tại, biến động, khối lượng, NN mua/bán
+       ├──► [TechnicalAnalysisTool] ── Tính toán toán học: SMA20, SMA50, RSI14, MACD, Bollinger Bands
+       ├──► [FinancialReportTool]   ── Doanh thu, LNST, P/E, P/B, EPS từ BCTC kiểm toán
+       ├──► [NewsAndEventsTool]     ── Tin tức mới nhất, sự kiện chi trả cổ tức
+       └──► [IntermarketMacroTool]  ── Chỉ số liên thị trường (Dow Jones, Dầu, Vàng, DXY)
+       │
+       ▼
+[Facts Context (Dữ liệu xác thực 100%)]
+       │
+       ▼
+[AI Brain - Chuốt từ & Tổng hợp]
+       ├── [Ưu tiên 1] 🤖 Local LLM: `gemma3:4b` qua Ollama (Offline, Miễn phí, Bảo mật)
+       ├── [Ưu tiên 2] ☁️ Cloud LLM: Gemini 2.5 Flash (Khi có API key)
+       └── [Ưu tiên 3] ⚡ Thuần tất định: Xuất trực tiếp bảng số liệu (Zero-LLM)
+       │
+       ▼
+[Streamlit UI - Phản hồi Streaming kèm Biểu đồ kỹ thuật & File đính kèm]
+```
+
+### Chạy Local LLM với Ollama
+
+Để sử dụng mô hình nội bộ siêu tốc, không tốn chi phí và bảo mật tuyệt đối:
+```bash
+# 1. Tải và chạy mô hình gemma3:4b trên Ollama
+ollama run gemma3:4b
+
+# 2. Khởi động ChatVNS (Agent sẽ tự động nhận diện Ollama tại localhost:11434)
+uv run python -m app.pipeline chat
+```
+
 ## Ghi chú
 
-- Qdrant chạy qua `docker compose up -d qdrant`
-- Embedding model mặc định: `BAAI/bge-m3` với vector dimension 1024. Embedding bắt buộc gọi Hugging Face API qua `HF_API_KEY`/`HG_API_KEY`; code không tải hoặc chạy model embedding local. Sau khi đổi embedding model/dim/API URL, chạy lại `python -m app.pipeline index` để rebuild Qdrant collection.
-- Retrieval dùng hybrid dense + BM25, sau đó rerank candidates bằng Hugging Face API với `BAAI/bge-reranker-v2-m3`. Reranker tự retry khi timeout/429/5xx và fallback về thứ tự hybrid nếu API vẫn lỗi. Có thể cấu hình `RERANK_API_RETRIES`, `RERANK_API_RETRY_BACKOFF`, tắt bằng `RERANK_ENABLED=0`, hoặc đổi model bằng `RERANK_MODEL`.
-- Answer chính dùng extractive context compression trước khi gọi LLM: chọn các câu liên quan nhất trong từng chunk, vẫn giữ source metadata. Có thể tắt bằng `CONTEXT_COMPRESSION_ENABLED=0`.
-- PDF text được đọc bằng PyMuPDF. Project không dùng OCR; PDF scan không có text layer sẽ không trích được nội dung chữ.
-- LLM mặc định: Gemini, đọc từ `.env`
-- Nếu chưa có `GEMINI_API_KEY`, app sẽ fallback về context retrieved thay vì gọi LLM
+- **Agent tất định:** Các phép tính kỹ thuật (RSI, SMA, MACD, Bollinger Bands) được tính bằng thuật toán toán học chính xác từ chuỗi nến lịch sử, LLM hoàn toàn không tham gia vào việc suy diễn con số.
+- **Local LLM `gemma3:4b`:** Đảm nhận vai trò "bộ não văn phong" để liên kết các dữ kiện, tổng hợp và chuốt câu từ mạch lạc cho nhà đầu tư.
+- **Qdrant:** Chạy qua `docker compose up -d qdrant`
+- **Embedding model mặc định:** `BAAI/bge-m3` với vector dimension 1024.
+- **Reranker:** `BAAI/bge-reranker-v2-m3` qua Hugging Face API với cơ chế retry và auto-fallback.
 
 ## Lộ trình gọn cho đánh giá và logs
 

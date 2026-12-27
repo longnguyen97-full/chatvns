@@ -12,7 +12,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from app.config import DATA_DIR, PROCESSED_DIR, RAW_DIR
+from app.config import APP_TICKERS, DATA_DIR, PROCESSED_DIR, RAW_DIR
 from app.evaluate import EVAL_CASES_PATH, EVAL_REPORT_DIR
 from app.observability import INTERACTION_LOG_PATH, load_interaction_logs
 from app.ui import (
@@ -77,7 +77,7 @@ def format_time(path: Path | None) -> str:
 
 
 def available_tickers() -> list[str]:
-    tickers: set[str] = set()
+    tickers: set[str] = set(APP_TICKERS)
     for category in ["html", "text", "csv", "pdf", "images", "metadata"]:
         root = RAW_DIR / category
         if not root.exists():

@@ -1,9 +1,9 @@
 from __future__ import annotations
 
+from pathlib import Path
 import re
 import sys
 import time
-from pathlib import Path
 
 import pandas as pd
 import streamlit as st
@@ -12,18 +12,21 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from app.config import DEFAULT_TOP_K, RAW_DIR
-from app.multimodal import artifact_label, multimodal_artifacts
+from app.config import APP_TICKERS, DEFAULT_TOP_K, GEMINI_MODEL, GEMINI_MODEL_OPTIONS, RAW_DIR
+from app.llm import is_ollama_available, DEFAULT_OLLAMA_MODEL
+from app.market_snapshot import load_latest_market_snapshot
+from app.multimodal import artifact_label, artifact_url, multimodal_artifacts
 from app.observability import append_interaction_log
 from app.qa_suggestions import load_suggested_questions
-from app.rag import answer_question
-from app.market_snapshot import load_latest_market_snapshot
+from app.rag import answer_question_stream, format_answer_citations
+from app.runtime_auth import set_runtime_api_keys
 from app.ui import (
     freshness_label,
     inject_app_css,
     mascot_path,
     render_disclaimer,
     render_hero,
+    render_stock_chart,
     render_trust_note,
     render_welcome,
 )
@@ -47,21 +50,31 @@ apply_metric_card_style()
 TICKER_PATTERN = re.compile(r"\b[A-Z]{2,5}\b")
 
 
-def stream_text(text: str):
-    for token in text.split(" "):
-        yield token + " "
-        time.sleep(0.01)
-
-
 def ensure_state() -> None:
     if "messages" not in st.session_state:
         st.session_state.messages = []
     if "pending_prompt" not in st.session_state:
         st.session_state.pending_prompt = None
+    if "gemini_api_key" not in st.session_state:
+        st.session_state.gemini_api_key = ""
+    if "hf_api_key" not in st.session_state:
+        st.session_state.hf_api_key = ""
+    if "gemini_model_preset" not in st.session_state:
+        st.session_state.gemini_model_preset = (
+            GEMINI_MODEL if GEMINI_MODEL in GEMINI_MODEL_OPTIONS else "Tùy chỉnh..."
+        )
+    if "gemini_model_custom" not in st.session_state:
+        st.session_state.gemini_model_custom = (
+            "" if GEMINI_MODEL in GEMINI_MODEL_OPTIONS else GEMINI_MODEL
+        )
+    if "gemini_model" not in st.session_state:
+        st.session_state.gemini_model = GEMINI_MODEL
+    if "preferred_backend" not in st.session_state:
+        st.session_state.preferred_backend = "auto"
 
 
 def available_tickers() -> set[str]:
-    tickers: set[str] = set()
+    tickers: set[str] = set(APP_TICKERS)
     for category in ["html", "text", "csv", "pdf", "images", "metadata"]:
         root = RAW_DIR / category
         if not root.exists():
@@ -89,6 +102,21 @@ def infer_tickers(question: str) -> list[str]:
     return list(dict.fromkeys(matches))
 
 
+def resolve_active_tickers(question: str, messages: list[dict]) -> tuple[str | None, list[str]]:
+    direct = infer_tickers(question)
+    if direct:
+        return (direct[0] if len(direct) == 1 else None), direct
+
+    # Multi-turn resolution: inherit recent ticker from conversation history
+    for msg in reversed(messages):
+        if msg.get("ticker"):
+            return msg["ticker"], [msg["ticker"]]
+        if msg.get("tickers"):
+            return msg["tickers"][0], msg["tickers"]
+
+    return None, []
+
+
 def render_sources(sources: list[dict]) -> None:
     with st.expander("Nguồn tham khảo", expanded=False):
         render_trust_note()
@@ -104,90 +132,160 @@ def render_sources(sources: list[dict]) -> None:
             if url:
                 st.markdown(f"- [{label}]({url})")
             else:
-                st.markdown(f"- {label}: `{artifact_path}`")
+                st.markdown(f"- `{link_target}`")
 
 
 def source_label(source: dict) -> str:
-    source_path = str(source.get("source_path") or source.get("artifact_path") or "")
-    ticker = source.get("ticker") or source.get("scope") or "market"
+    path = str(source.get("source_path") or source.get("artifact_path") or "")
+    ticker = str(source.get("ticker") or source.get("scope") or "Thị trường").upper()
     if source.get("structure_type") == "market_snapshot":
-        return f"{ticker} - Bảng giá và giao dịch"
-    if "analysis_report" in source_path:
-        return f"{ticker} - Báo cáo phân tích"
-    if "financial_document" in source_path or "financial_documents" in source_path:
-        return f"{ticker} - Báo cáo tài chính"
-    if "ticker_news" in source_path or "news_events" in source_path:
-        return f"{ticker} - Tin tức và sự kiện"
-    if "stock_overview" in source_path:
-        return f"{ticker} - Trang tổng quan cổ phiếu"
-    if "world_market" in source_path:
+        return f"Bảng giá {ticker}"
+    if "analysis_report" in path:
+        return f"Báo cáo phân tích {ticker}"
+    if "financial_document" in path or "financial_documents" in path:
+        return f"Báo cáo tài chính {ticker}"
+    if "ticker_news" in path or "news_events" in path:
+        return f"Tin tức {ticker}"
+    if "stock_overview" in path:
+        return f"Tổng quan {ticker}"
+    if "world_market" in path:
         return "Thị trường thế giới"
-    return f"{ticker} - Nguồn dữ liệu"
+    return f"Tài liệu {ticker}"
 
 
-def render_multimodal(ticker: str | None, key_prefix: str) -> None:
-    if not ticker:
-        return
-
+def render_multimodal(ticker: str, key_prefix: str = "") -> None:
     artifacts = multimodal_artifacts(ticker)
-    chart = artifacts["chart"]
-    tables = artifacts["tables"]
-    pdfs = artifacts["pdfs"]
-
-    if not chart and not tables and not pdfs:
+    if not any(artifacts.values()):
         return
 
-    with st.expander("Dữ liệu liên quan", expanded=True):
-        tab_chart, tab_tables, tab_pdfs = st.tabs(
-            ["Biểu đồ giá", "Bảng giá / dữ liệu", "Báo cáo PDF"]
-        )
-        with tab_chart:
-            if chart:
+    with st.expander(f"📁 Dữ liệu trực quan & đính kèm: {ticker}", expanded=False):
+        tab_labels = ["Biểu đồ kỹ thuật", "Báo cáo PDF", "Bảng dữ liệu"]
+        chart_tab, pdf_tab, table_tab = st.tabs(tab_labels)
+
+        with chart_tab:
+            chart = artifacts.get("chart")
+            if chart and isinstance(chart, Path) and chart.exists():
                 st.image(str(chart), caption=artifact_label(chart), use_container_width=True)
             else:
-                st.info("Chưa có ảnh biểu đồ cho mã này.")
+                st.info("Chưa có ảnh biểu đồ kỹ thuật.")
 
-        with tab_tables:
-            if tables:
-                table_options = [str(path.relative_to(PROJECT_ROOT)) for path in tables]
-                selected_table = st.selectbox(
-                    "Chọn bảng dữ liệu",
-                    options=table_options,
-                    format_func=lambda value: f"{artifact_label(PROJECT_ROOT / value)} - {Path(value).name}",
-                    key=f"{key_prefix}_table_{ticker}",
-                )
-                table_path = PROJECT_ROOT / selected_table
-                try:
-                    st.dataframe(pd.read_csv(table_path), use_container_width=True)
-                except Exception:
-                    st.code(table_path.read_text(encoding="utf-8-sig", errors="ignore")[:5000])
-            else:
-                st.info("Chưa có bảng CSV cho mã này.")
-
-        with tab_pdfs:
+        with pdf_tab:
+            pdfs = artifacts.get("pdfs", [])
             if pdfs:
-                for index, pdf in enumerate(pdfs):
-                    st.write(f"- {artifact_label(pdf)}: `{pdf.relative_to(PROJECT_ROOT).as_posix()}`")
-                    st.download_button(
-                        "Tải báo cáo PDF",
-                        data=pdf.read_bytes(),
-                        file_name=pdf.name,
-                        mime="application/pdf",
-                        key=f"{key_prefix}_pdf_{index}_{pdf.name}",
-                    )
+                for pdf_index, item in enumerate(pdfs):
+                    path = item if isinstance(item, Path) else Path(str(item))
+                    if not path.exists():
+                        continue
+                    col1, col2 = st.columns([3, 1])
+                    url = artifact_url(path)
+                    with col1:
+                        st.write(f"📄 **{artifact_label(path)}**")
+                        if url:
+                            st.caption(f"[Liên kết nguồn gốc]({url})")
+                        else:
+                            st.caption(f"Tệp: `{path.name}`")
+                    with col2:
+                        try:
+                            pdf_bytes = path.read_bytes()
+                            st.download_button(
+                                "Tải PDF",
+                                data=pdf_bytes,
+                                file_name=path.name,
+                                mime="application/pdf",
+                                key=f"{key_prefix}_pdf_{pdf_index}",
+                            )
+                        except Exception:
+                            st.write("Không đọc được file PDF.")
             else:
-                st.info("Chưa có PDF cho mã này.")
+                st.info("Chưa có file PDF nào.")
+
+        with table_tab:
+            tables = artifacts.get("tables", [])
+            if tables:
+                for table_index, item in enumerate(tables):
+                    path = item if isinstance(item, Path) else Path(str(item))
+                    if not path.exists():
+                        continue
+                    st.write(f"📊 **{artifact_label(path)}** (`{path.name}`)")
+                    try:
+                        df = pd.read_csv(path)
+                        st.dataframe(df, use_container_width=True, height=220)
+                    except Exception:
+                        st.write("Không đọc được bảng CSV.")
+            else:
+                st.info("Chưa có bảng dữ liệu CSV nào.")
 
 
 ensure_state()
 
 with st.sidebar:
-    st.image(str(mascot_path("chatvns")), width=118)
-    st.title("ChatVNS")
-    st.caption("Trợ lý chứng khoán Việt Nam")
-    st.link_button("💬 Trợ lý phân tích", "/", use_container_width=True)
+    st.image(str(mascot_path("chatvns")), width=96)
+    st.subheader("Trợ lý ChatVNS")
+    st.caption("Kiến trúc Single-Agent tất định kết hợp Local LLM.")
     st.link_button("📊 Bảng điều khiển", "/1_Dashboard", use_container_width=True)
     st.divider()
+
+    ollama_online = is_ollama_available()
+    st.markdown("##### 🧠 Bộ não suy luận (AI Brain)")
+    backend_labels = [
+        f"🤖 Local LLM: {DEFAULT_OLLAMA_MODEL} ({'🟢 Online' if ollama_online else '🔴 Offline'})",
+        "☁️ Cloud LLM: Gemini",
+        "⚡ Thuần tất định (Zero-LLM)",
+    ]
+    backend_keys = ["local_ollama", "gemini", "deterministic"]
+
+    default_idx = 0 if ollama_online else (1 if st.session_state.gemini_api_key else 0)
+    selected_backend_label = st.radio(
+        "Lựa chọn mô hình chuốt từ:",
+        options=backend_labels,
+        index=default_idx,
+        help="Agent tất định đảm bảo trích xuất số liệu chuẩn xác 100%. LLM đảm nhiệm vai trò tổng hợp & chuốt từ tự nhiên.",
+    )
+    selected_idx = backend_labels.index(selected_backend_label)
+    preferred_backend = backend_keys[selected_idx]
+    st.session_state.preferred_backend = preferred_backend
+
+    if preferred_backend == "local_ollama":
+        if ollama_online:
+            st.success("🟢 Local Ollama sẵn sàng: phản hồi siêu tốc, bảo mật dữ liệu tuyệt đối.")
+        else:
+            st.warning("⚠️ Chưa kết nối Ollama tại `localhost:11434`. Chạy lệnh `ollama run gemma3:4b` để bật.")
+    elif preferred_backend == "deterministic":
+        st.info("⚡ Chế độ thuần tất định: xuất dữ liệu trực tiếp từ các công cụ phân tích không qua LLM.")
+
+    with st.expander("🔑 Cấu hình API Cloud", expanded=(preferred_backend == "gemini" and not st.session_state.gemini_api_key)):
+        st.caption("Key chỉ được giữ trong bộ nhớ phiên hiện tại, không ghi vào file.")
+        st.text_input(
+            "Gemini API key",
+            type="password",
+            key="gemini_api_key",
+            placeholder="Nhập key nếu dùng Cloud Gemini",
+        )
+        st.selectbox(
+            "Gemini model",
+            options=[*GEMINI_MODEL_OPTIONS, "Tùy chỉnh..."],
+            key="gemini_model_preset",
+        )
+        if st.session_state.gemini_model_preset == "Tùy chỉnh...":
+            st.text_input(
+                "Tên Gemini model tùy chỉnh",
+                key="gemini_model_custom",
+                placeholder="VD: gemini-3.5-flash-lite",
+            )
+            active_gemini_model = st.session_state.gemini_model_custom.strip() or GEMINI_MODEL
+        else:
+            active_gemini_model = st.session_state.gemini_model_preset
+        st.session_state.gemini_model = active_gemini_model
+        st.text_input(
+            "Hugging Face token (tùy chọn)",
+            type="password",
+            key="hf_api_key",
+            placeholder="Dùng cho reranking nâng cao",
+        )
+        st.markdown(
+            "[Tạo Gemini API key](https://aistudio.google.com/app/apikey) · "
+            "[Tạo HF token](https://huggingface.co/settings/tokens)"
+        )
 
     if st.button("Xóa hội thoại", use_container_width=True, icon="🧹"):
         st.session_state.messages = []
@@ -207,6 +305,12 @@ with st.sidebar:
                     ):
                         st.session_state.pending_prompt = question
                         st.rerun()
+
+set_runtime_api_keys(
+    gemini_api_key=st.session_state.gemini_api_key,
+    hf_api_key=st.session_state.hf_api_key,
+    gemini_model=st.session_state.gemini_model,
+)
 
 
 ticker_options = sorted(available_tickers())
@@ -229,6 +333,8 @@ for message_index, message in enumerate(st.session_state.messages):
     avatar = str(mascot_path("chat")) if message["role"] == "assistant" else "👤"
     with st.chat_message(message["role"], avatar=avatar):
         st.markdown(message["content"])
+        if message.get("ticker"):
+            render_stock_chart(message["ticker"])
         if message.get("sources"):
             render_sources(message["sources"])
         if message.get("ticker"):
@@ -245,34 +351,45 @@ prompt = st.session_state.pending_prompt or typed_prompt
 st.session_state.pending_prompt = None
 
 if prompt:
-    detected_tickers = infer_tickers(prompt)
-    detected_ticker = detected_tickers[0] if len(detected_tickers) == 1 else None
+    detected_ticker, detected_tickers = resolve_active_tickers(prompt, st.session_state.messages)
     st.session_state.messages.append({"role": "user", "content": prompt})
 
     with st.chat_message("user", avatar="👤"):
         st.markdown(prompt)
 
     with st.chat_message("assistant", avatar=str(mascot_path("chat"))):
-        with st.status("Đang tìm dữ liệu và kiểm tra nguồn...", expanded=True) as status:
+        with st.status("Đang tìm dữ liệu và phân tích...", expanded=True) as status:
             progress_col, mascot_col = st.columns([4, 1])
-            progress_col.write("Truy xuất kết hợp → xếp hạng lại → tạo câu trả lời")
+            ticker_hint = f" (Mã: {detected_ticker})" if detected_ticker else ""
+            active_backend = st.session_state.get("preferred_backend", "auto")
+            backend_title = (
+                f"Local LLM {DEFAULT_OLLAMA_MODEL}"
+                if active_backend == "local_ollama"
+                else (f"Cloud Gemini ({st.session_state.gemini_model})" if active_backend == "gemini" else "Thuần tất định")
+            )
+            progress_col.write(f"Agent tất định kích hoạt công cụ{ticker_hint} → {backend_title} chuốt từ")
             mascot_col.image(str(mascot_path("processing")), width=72)
             started_at = time.perf_counter()
-            result = answer_question(prompt, ticker=detected_ticker, top_k=DEFAULT_TOP_K)
+            stream, sources, ctx = answer_question_stream(
+                prompt,
+                ticker=detected_ticker,
+                top_k=DEFAULT_TOP_K,
+                preferred_backend=active_backend,
+            )
             latency_ms = round((time.perf_counter() - started_at) * 1000, 2)
-            status.update(label=f"Đã hoàn tất trong {latency_ms / 1000:.1f}s", state="complete", expanded=False)
+            status.update(label=f"Đã hoàn tất xử lý ({latency_ms / 1000:.1f}s)", state="complete", expanded=False)
 
-        answer = result["answer"]
-        st.write_stream(stream_text(answer))
+        raw_answer = st.write_stream(stream)
+        answer = format_answer_citations(raw_answer or "", sources)
 
         if detected_ticker:
-            snapshot = load_latest_market_snapshot(detected_ticker)
+            snapshot = ctx.get("snapshot") or load_latest_market_snapshot(detected_ticker)
             if snapshot:
                 updated_at = snapshot.row.get("crawled_at_utc") or snapshot.row.get("updated_at")
                 label, css_class = freshness_label(updated_at)
                 st.markdown(f'<span class="{css_class}">&#9679; {label}</span>', unsafe_allow_html=True)
+            render_stock_chart(detected_ticker)
 
-        sources = result.get("sources", [])
         if sources:
             render_sources(sources)
         for ticker in detected_tickers:

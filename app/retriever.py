@@ -1,12 +1,17 @@
 from __future__ import annotations
 
 from dataclasses import replace
+import logging
 
 from app.config import RERANK_CANDIDATE_LIMIT
 from app.keyword_search import keyword_search
 from app.reranker import get_reranker
+from app.runtime_auth import has_hf_api_key
 from app.schemas import RetrievedChunk
 from app.vector_store import retrieve as dense_retrieve
+
+
+logger = logging.getLogger(__name__)
 
 
 def hybrid_retrieve(
@@ -20,7 +25,12 @@ def hybrid_retrieve(
     dense_limit = max(top_k * 4, 20)
     keyword_limit = max(top_k * 4, 20)
 
-    dense_hits = dense_retrieve(query, top_k=dense_limit, ticker=ticker)
+    dense_hits: list[RetrievedChunk] = []
+    if has_hf_api_key():
+        try:
+            dense_hits = dense_retrieve(query, top_k=dense_limit, ticker=ticker)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Dense retrieval unavailable; using BM25 fallback: %s", exc)
     keyword_hits = keyword_search(query, top_k=keyword_limit, ticker=ticker)
 
     merged: dict[str, RetrievedChunk] = {}

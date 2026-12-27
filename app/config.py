@@ -15,15 +15,30 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DATA_DIR = PROJECT_ROOT / "data"
 RAW_DIR = DATA_DIR / "raw"
 PROCESSED_DIR = DATA_DIR / "processed"
+REQUIRE_USER_API_KEYS = os.getenv("REQUIRE_USER_API_KEYS", "").strip().lower() in {
+    "1",
+    "true",
+    "yes",
+}
 
 QDRANT_URL = os.getenv("QDRANT_URL", "http://localhost:6333")
+QDRANT_API_KEY = os.getenv("QDRANT_API_KEY", "")
 QDRANT_COLLECTION = os.getenv("QDRANT_COLLECTION", "stockqa_chunks")
+APP_TICKERS = {
+    ticker.strip().upper()
+    for ticker in os.getenv("APP_TICKERS", "").split(",")
+    if ticker.strip()
+}
 
 HF_API_KEY = (
-    os.getenv("HF_API_KEY")
-    or os.getenv("HG_API_KEY")
-    or os.getenv("HUGGINGFACEHUB_API_TOKEN")
-    or ""
+    ""
+    if REQUIRE_USER_API_KEYS
+    else (
+        os.getenv("HF_API_KEY")
+        or os.getenv("HG_API_KEY")
+        or os.getenv("HUGGINGFACEHUB_API_TOKEN")
+        or ""
+    )
 )
 if HF_API_KEY:
     os.environ.setdefault("HF_TOKEN", HF_API_KEY)
@@ -48,8 +63,15 @@ EMBEDDING_CACHE_ENABLED = os.getenv("EMBEDDING_CACHE_ENABLED", "1").strip().lowe
 }
 EMBEDDING_CACHE_PATH = Path(os.getenv("EMBEDDING_CACHE_PATH", str(PROCESSED_DIR / "embedding_cache.sqlite3")))
 
-GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
+GEMINI_API_KEY = "" if REQUIRE_USER_API_KEYS else os.getenv("GEMINI_API_KEY", "")
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
+GEMINI_MODEL_OPTIONS = (
+    "gemini-3.5-flash-lite",
+    "gemini-3.6-flash",
+    "gemini-3-flash-preview",
+    "gemini-2.5-flash-lite",
+    "gemini-2.5-flash",
+)
 
 DEFAULT_CHUNK_SIZE = int(os.getenv("CHUNK_SIZE", "1200"))
 DEFAULT_CHUNK_OVERLAP = int(os.getenv("CHUNK_OVERLAP", "180"))

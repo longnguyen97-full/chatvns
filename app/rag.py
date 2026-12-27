@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 import re
+from typing import Iterator
 
-from app.config import DEFAULT_TOP_K, GEMINI_API_KEY, GEMINI_MODEL, RAW_DIR
+from app.config import DEFAULT_TOP_K, RAW_DIR
 from app.context_compression import compress_chunk_text
 from app.intermarket import build_intermarket_context
 from app.market_snapshot import (
@@ -17,6 +18,7 @@ from app.market_snapshot import (
 from app.prompts import load_prompt
 from app.retriever import hybrid_retrieve
 from app.schemas import RetrievedChunk
+from app.runtime_auth import get_gemini_api_key, get_gemini_model
 from app.technical_analysis import build_technical_context, is_technical_query
 
 
@@ -57,29 +59,79 @@ def build_prompt(question: str, chunks: list[RetrievedChunk], extra_context: str
     )
 
 
-def generate_answer(question: str, chunks: list[RetrievedChunk], extra_context: str = "") -> str:
+def generate_answer_stream(
+    question: str,
+    chunks: list[RetrievedChunk],
+    extra_context: str = "",
+) -> Iterator[str]:
     if not chunks and not extra_context:
-        return "Chưa tìm thấy context phù hợp trong vector DB. Hãy index `data/raw` trước."
+        yield "Chưa tìm thấy context phù hợp trong vector DB. Hãy index `data/raw` trước."
+        return
 
     prompt = build_prompt(question, chunks, extra_context)
-    if GEMINI_API_KEY:
+    api_key = get_gemini_api_key()
+    if api_key:
         try:
-            import google.generativeai as genai
+            from google import genai
 
-            genai.configure(api_key=GEMINI_API_KEY)
-            model = genai.GenerativeModel(GEMINI_MODEL)
-            response = model.generate_content(prompt)
-            return response.text or ""
+            client = genai.Client(api_key=api_key)
+            response = client.models.generate_content_stream(model=get_gemini_model(), contents=prompt)
+            for chunk in response:
+                if chunk.text:
+                    yield chunk.text
+            return
         except Exception as exc:
-            return (
+            yield (
                 f"Không gọi được Gemini ({exc}). Context liên quan:\n\n"
                 f"{extra_context}\n\n{build_context(chunks, question)}"
             )
+            return
 
-    return (
-        "Chưa cấu hình `GEMINI_API_KEY` nên trả về context liên quan nhất:\n\n"
+    yield (
+        "Bạn chưa nhập Gemini API key nên hệ thống trả về context liên quan nhất:\n\n"
         f"{extra_context}\n\n{build_context(chunks, question)}"
     )
+
+
+def generate_answer(question: str, chunks: list[RetrievedChunk], extra_context: str = "") -> str:
+    return "".join(generate_answer_stream(question, chunks, extra_context))
+
+
+def generate_quick_summary_stream(
+    question: str,
+    snapshot,
+    chunks: list[RetrievedChunk],
+    ticker: str,
+    sources: list[dict] | None = None,
+) -> Iterator[str]:
+    fallback = format_quick_stock_summary(snapshot, chunks, ticker=ticker)
+    if sources:
+        fallback = format_answer_citations(fallback, sources)
+
+    api_key = get_gemini_api_key()
+    if not api_key:
+        yield fallback
+        return
+
+    try:
+        from google import genai
+
+        client = genai.Client(api_key=api_key)
+        prompt = load_prompt("quick_summary.md").format(
+            ticker=ticker.upper(),
+            question=question,
+            compressed_context=compressed_quick_summary_context(snapshot, chunks),
+        )
+        response = client.models.generate_content_stream(model=get_gemini_model(), contents=prompt)
+        yielded_any = False
+        for chunk in response:
+            if chunk.text:
+                yielded_any = True
+                yield chunk.text
+        if not yielded_any:
+            yield fallback
+    except Exception:
+        yield fallback
 
 
 def generate_quick_summary(
@@ -87,26 +139,9 @@ def generate_quick_summary(
     snapshot,
     chunks: list[RetrievedChunk],
     ticker: str,
+    sources: list[dict] | None = None,
 ) -> str:
-    fallback = format_quick_stock_summary(snapshot, chunks, ticker=ticker)
-    if not GEMINI_API_KEY:
-        return fallback
-
-    try:
-        import google.generativeai as genai
-
-        genai.configure(api_key=GEMINI_API_KEY)
-        model = genai.GenerativeModel(GEMINI_MODEL)
-        prompt = load_prompt("quick_summary.md").format(
-            ticker=ticker.upper(),
-            question=question,
-            compressed_context=compressed_quick_summary_context(snapshot, chunks),
-        )
-        response = model.generate_content(prompt)
-        answer = (response.text or "").strip()
-        return answer or fallback
-    except Exception:
-        return fallback
+    return "".join(generate_quick_summary_stream(question, snapshot, chunks, ticker=ticker, sources=sources))
 
 
 def chunk_source(chunk: RetrievedChunk) -> dict:
@@ -168,7 +203,11 @@ def format_answer_citations(answer: str, sources: list[dict]) -> str:
     return formatted
 
 
-def answer_question(question: str, ticker: str | None = None, top_k: int = DEFAULT_TOP_K) -> dict:
+def prepare_rag_context(
+    question: str,
+    ticker: str | None = None,
+    top_k: int = DEFAULT_TOP_K,
+) -> dict:
     chunks = hybrid_retrieve(question, top_k=top_k, ticker=ticker)
     extra_context_parts: list[str] = []
     sources = [chunk_source(chunk) for chunk in chunks]
@@ -204,12 +243,37 @@ def answer_question(question: str, ticker: str | None = None, top_k: int = DEFAU
             extra_context_parts.append(technical_context)
 
     extra_context = "\n\n---\n\n".join(extra_context_parts)
-    if quick_summary_query and ticker:
-        answer = generate_quick_summary(question, snapshot, chunks, ticker=ticker)
-    elif snapshot and snapshot_context:
-        answer = format_market_snapshot_answer(snapshot)
-    else:
-        answer = generate_answer(question, chunks, extra_context)
+    return {
+        "chunks": chunks,
+        "sources": sources,
+        "snapshot": snapshot,
+        "snapshot_context": snapshot_context,
+        "extra_context": extra_context,
+        "quick_summary_query": quick_summary_query,
+    }
+
+
+def answer_question_stream(
+    question: str,
+    ticker: str | None = None,
+    top_k: int = DEFAULT_TOP_K,
+    preferred_backend: str = "auto",
+) -> tuple[Iterator[str], list[dict], dict]:
+    from app.agent import DeterministicAgent
+
+    agent = DeterministicAgent(preferred_backend=preferred_backend)
+    stream, sources, ctx = agent.execute_stream(question, ticker=ticker, preferred_backend=preferred_backend)
+    return stream, sources, ctx
+
+
+def answer_question(
+    question: str,
+    ticker: str | None = None,
+    top_k: int = DEFAULT_TOP_K,
+    preferred_backend: str = "auto",
+) -> dict:
+    stream, sources, _ = answer_question_stream(question, ticker=ticker, top_k=top_k, preferred_backend=preferred_backend)
+    answer = "".join(stream)
     answer = format_answer_citations(answer, sources)
     return {
         "question": question,

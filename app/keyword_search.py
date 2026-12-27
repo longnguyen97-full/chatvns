@@ -11,8 +11,13 @@ from app.schemas import RetrievedChunk
 TOKEN_PATTERN = re.compile(r"[\wÀ-ỹ]+", flags=re.UNICODE)
 
 
-def tokenize(text: str) -> list[str]:
-    return TOKEN_PATTERN.findall(text.lower())
+def tokenize(text: str, include_bigrams: bool = True) -> list[str]:
+    unigrams = TOKEN_PATTERN.findall(text.lower())
+    if not include_bigrams or len(unigrams) < 2:
+        return unigrams
+    # Bigrams help capture Vietnamese compound terms (e.g. 'doanh_thu', 'loi_nhuan', 'co_tuc')
+    bigrams = [f"{unigrams[i]}_{unigrams[i+1]}" for i in range(len(unigrams) - 1)]
+    return unigrams + bigrams
 
 
 def load_processed_chunks(ticker: str | None = None) -> list[dict]:

@@ -11,6 +11,7 @@ from app.config import (
     EMBEDDING_CACHE_ENABLED,
     EMBEDDING_CACHE_PATH,
     EMBEDDING_MODEL,
+    QDRANT_API_KEY,
     QDRANT_COLLECTION,
     QDRANT_URL,
 )
@@ -20,7 +21,10 @@ from app.schemas import Chunk, RetrievedChunk
 
 
 def get_qdrant_client() -> QdrantClient:
-    return QdrantClient(url=QDRANT_URL)
+    kwargs = {"url": QDRANT_URL}
+    if QDRANT_API_KEY:
+        kwargs["api_key"] = QDRANT_API_KEY
+    return QdrantClient(**kwargs)
 
 
 def ensure_collection(client: QdrantClient, vector_size: int) -> None:

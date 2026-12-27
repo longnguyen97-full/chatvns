@@ -15,9 +15,9 @@ from app.config import (
     EMBEDDING_DIM,
     EMBEDDING_MODEL,
     EMBEDDING_PROVIDER,
-    HF_API_KEY,
     HF_INFERENCE_PROVIDER,
 )
+from app.runtime_auth import get_hf_api_key
 
 
 class EmbeddingModel:
@@ -31,12 +31,13 @@ class EmbeddingModel:
         return self._api_embedding(texts)
 
     def _api_embedding(self, texts: list[str]) -> list[list[float]]:
-        if not HF_API_KEY:
-            raise RuntimeError("HF_API_KEY is required for Hugging Face API embeddings")
+        api_key = get_hf_api_key()
+        if not api_key:
+            raise RuntimeError("Enter a Hugging Face token to use API embeddings")
         if not texts:
             return []
 
-        client_kwargs = {"api_key": HF_API_KEY, "timeout": EMBEDDING_API_TIMEOUT}
+        client_kwargs = {"api_key": api_key, "timeout": EMBEDDING_API_TIMEOUT}
         if EMBEDDING_API_URL:
             client = InferenceClient(model=EMBEDDING_API_URL, **client_kwargs)
             model = None

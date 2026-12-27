@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 from app.config import RAW_DIR
@@ -52,8 +53,9 @@ def has_meaningful_csv_content(path: Path) -> bool:
     return any(row.count(",") >= 2 for row in non_empty_rows[:3])
 
 
-def artifact_label(path: Path) -> str:
-    stem = path.stem.lower()
+def artifact_label(path: Path | str) -> str:
+    path_obj = Path(path) if isinstance(path, str) else path
+    stem = path_obj.stem.lower()
     if "stock_overview_timeseries" in stem:
         return "Bảng giá và giao dịch"
     if "financial_document" in stem or "financial_documents" in stem:
@@ -64,7 +66,27 @@ def artifact_label(path: Path) -> str:
         return "Tin tức và sự kiện"
     if "chart" in stem or "tradingview" in stem:
         return "Biểu đồ TradingView"
-    return path.name
+    return path_obj.name
+
+
+def artifact_metadata(path: Path | str) -> dict:
+    path_obj = Path(path) if isinstance(path, str) else path
+    scope = path_obj.parent.name
+    meta_candidates = [
+        RAW_DIR / "metadata" / scope / f"{path_obj.name}.metadata.json",
+        RAW_DIR / "metadata" / scope / f"{path_obj.stem}.metadata.json",
+    ]
+    for meta_path in meta_candidates:
+        if meta_path.exists():
+            try:
+                return json.loads(meta_path.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+    return {}
+
+
+def artifact_url(path: Path | str) -> str | None:
+    return artifact_metadata(path).get("url")
 
 
 def ticker_pdfs(ticker: str | None, limit: int = 5) -> list[Path]:

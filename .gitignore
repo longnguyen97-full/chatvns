@@ -5,15 +5,23 @@ build/
 dist/
 wheels/
 *.egg-info
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
 
-# Virtual environments
+# Virtual environments & local env
 .venv/
 .env
 
-# Data and logs
+# DeepEval telemetry & cache
+.deepeval/
+
+# Data, logs, and database caches
 data/
 data/logs/
 data/evaluation/reports/
+*.sqlite3-journal
+*.sqlite3-wal
 
 # Application-specific cache directories
 app/__pycache__/
@@ -21,3 +29,13 @@ app/__pycache__/
 # Celery beat schedule files
 bot-collect-data/__pycache__/
 bot-collect-data/celerybeat-schedule*
+
+# Hugging Face deployment artifacts
+hf-space/
+prepare_hf_space.ps1
+
+# IDE & OS files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

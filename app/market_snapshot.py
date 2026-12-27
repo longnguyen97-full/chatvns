@@ -65,37 +65,27 @@ def build_market_snapshot_context(snapshot: MarketSnapshot | None) -> str:
 
     row = snapshot.row
     fields = [
-        ("ticker", "Ticker"),
-        ("company_name", "Company"),
-        ("exchange", "Exchange"),
-        ("price", "Current price"),
-        ("change", "Change"),
-        ("change_percent", "Change percent"),
-        ("volume", "Volume"),
-        ("updated_at", "Updated at"),
-        ("day_high", "Day high"),
-        ("day_low", "Day low"),
-        ("reference_price", "Reference price"),
-        ("price_ceiling", "Ceiling price"),
-        ("price_floor", "Floor price"),
-        ("foreign_buy_volume", "Foreign buy volume"),
-        ("foreign_sell_volume", "Foreign sell volume"),
-        ("bid_1_price", "Best bid"),
-        ("offer_1_price", "Best offer"),
+        f"ticker={snapshot.ticker}",
+        f"source_path={snapshot.path.relative_to(RAW_DIR.parent).as_posix()}",
+        f"company_name={row.get('company_name', '')}",
+        f"exchange={row.get('exchange', '')}",
+        f"price={row.get('price', '')}",
+        f"change={row.get('change', '')}",
+        f"change_percent={row.get('change_percent', '')}",
+        f"volume={row.get('volume', '')}",
+        f"reference_price={row.get('reference_price', '')}",
+        f"price_ceiling={row.get('price_ceiling', '')}",
+        f"price_floor={row.get('price_floor', '')}",
+        f"day_high={row.get('day_high', '')}",
+        f"day_low={row.get('day_low', '')}",
+        f"average_price={row.get('average_price', '')}",
+        f"foreign_buy_volume={row.get('foreign_buy_volume', '')}",
+        f"foreign_sell_volume={row.get('foreign_sell_volume', '')}",
+        f"updated_at={row.get('updated_at', '')}",
+        f"crawled_at_utc={row.get('crawled_at_utc', '')}",
     ]
-
-    lines = [
-        f"Market snapshot source: {snapshot.path.relative_to(RAW_DIR.parent).as_posix()}",
-        (
-            "Use this snapshot as the primary source for questions about current/latest price, "
-            "change, volume or liquidity. Do not confuse current price with analyst target price."
-        ),
-    ]
-    for key, label in fields:
-        value = row.get(key)
-        if value:
-            lines.append(f"{label}: {value}")
-    return "\n".join(lines)
+    non_empty = [field for field in fields if not field.endswith("=")]
+    return "Market snapshot for active stock price:\n" + "\n".join(non_empty)
 
 
 def compact_text(text: str, limit: int = 160) -> str:
@@ -105,14 +95,21 @@ def compact_text(text: str, limit: int = 160) -> str:
     return compact[: limit - 3].rstrip() + "..."
 
 
+def clean_raw_sources_from_text(text: str) -> str:
+    cleaned = re.sub(r"\[\s*(?:Nguồn|Nguon):\s*raw/[^\]]+\]", "", str(text), flags=re.IGNORECASE)
+    cleaned = re.sub(r"\(\s*(?:Nguồn|Nguon):\s*raw/[^\)]+\)", "", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"(?:Nguồn|Nguon):\s*raw/\S+", "", cleaned, flags=re.IGNORECASE)
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
 def sentence_candidates(text: str) -> list[str]:
     normalized = re.sub(r"\s+", " ", str(text)).strip()
     if not normalized:
         return []
     return [
-        sentence.strip(" -:\t")
+        clean_raw_sources_from_text(sentence.strip(" -:\t"))
         for sentence in re.split(r"(?<=[.!?])\s+|\n+", normalized)
-        if len(sentence.strip()) >= 40
+        if len(sentence.strip()) >= 30
     ]
 
 
@@ -128,7 +125,9 @@ def extract_bullets(chunks, terms: list[str], limit: int = 2) -> list[str]:
         for sentence in sentence_candidates(getattr(chunk, "text", "")):
             if not normalized_contains_any(sentence, terms):
                 continue
-            bullet = compact_text(sentence)
+            bullet = compact_text(clean_raw_sources_from_text(sentence))
+            if not bullet or len(bullet) < 25:
+                continue
             key = bullet.lower()
             if key in seen:
                 continue
@@ -139,20 +138,45 @@ def extract_bullets(chunks, terms: list[str], limit: int = 2) -> list[str]:
     return bullets
 
 
+def friendly_source_title(path_str: str, ticker: str = "") -> str:
+    lower = path_str.lower()
+    t = ticker.upper() or "Cổ phiếu"
+    if "stock_overview_timeseries" in lower:
+        return f"Bảng giá {t}"
+    if "financial_document" in lower or "financial_documents" in lower:
+        return f"Báo cáo tài chính {t}"
+    if "analysis_report" in lower:
+        return f"Báo cáo phân tích {t}"
+    if "ticker_news" in lower or "news_events" in lower:
+        return f"Tin tức {t}"
+    if "stock_overview" in lower:
+        return f"Tổng quan {t}"
+    if "world_market" in lower:
+        return "Thị trường thế giới"
+    return f"Tài liệu {t}"
+
+
 def source_bullets(snapshot: MarketSnapshot | None, chunks, limit: int = 4) -> list[str]:
     sources: list[str] = []
     seen: set[str] = set()
     if snapshot:
-        snapshot_source = snapshot.path.relative_to(RAW_DIR.parent).as_posix()
-        sources.append(f"{snapshot_source} | https://24hmoney.vn/stock/{snapshot.ticker}")
-        seen.add(snapshot_source)
+        label = f"Bảng giá {snapshot.ticker}"
+        sources.append(f"[{label}](https://24hmoney.vn/stock/{snapshot.ticker})")
+        seen.add(snapshot.path.as_posix())
 
     for chunk in chunks or []:
         source_path = str(getattr(chunk, "source_path", ""))
         if not source_path or source_path in seen:
             continue
         seen.add(source_path)
-        sources.append(source_path)
+        meta = getattr(chunk, "metadata", {}) or {}
+        url = meta.get("url")
+        ticker = getattr(chunk, "ticker", "")
+        label = friendly_source_title(source_path, ticker)
+        if url:
+            sources.append(f"[{label}]({url})")
+        else:
+            sources.append(f"**{label}**")
         if len(sources) >= limit:
             break
     return sources
@@ -196,7 +220,7 @@ def format_quick_stock_summary(snapshot: MarketSnapshot | None, chunks=None, tic
     price = row.get("price") or "chưa có dữ liệu"
     change_percent = row.get("change_percent") or ""
     volume = row.get("volume") or "chưa có dữ liệu"
-    price_line = f"{price} {change_percent}" if change_percent else price
+    price_line = f"{price} ({change_percent})" if change_percent and not change_percent.startswith("(") else f"{price} {change_percent}" if change_percent else price
 
     highlights = extract_bullets(
         chunks,
@@ -209,27 +233,27 @@ def format_quick_stock_summary(snapshot: MarketSnapshot | None, chunks=None, tic
 
     if not highlights:
         highlights = [
-            compact_text(getattr(chunk, "text", ""), limit=150)
+            compact_text(clean_raw_sources_from_text(getattr(chunk, "text", "")), limit=150)
             for chunk in (chunks or [])[:2]
-            if compact_text(getattr(chunk, "text", ""), limit=150)
+            if compact_text(clean_raw_sources_from_text(getattr(chunk, "text", "")), limit=150)
         ]
     if not highlights:
-        highlights = ["Chưa tìm thấy điểm nổi bật rõ ràng trong context retrieved."]
+        highlights = ["Chưa tìm thấy điểm nổi bật rõ ràng trong dữ liệu đã lập chỉ mục."]
     if not risks:
-        risks = ["Context hiện tại chưa nêu rủi ro cụ thể; cần đọc thêm báo cáo/tin tức liên quan."]
+        risks = ["Context hiện tại chưa nêu rủi ro cụ thể; hãy tham khảo thêm báo cáo tài chính."]
 
     lines = [
         f"## {resolved_ticker} - Tóm tắt nhanh",
         "",
-        f"- Giá hiện tại: {price_line}",
-        f"- Thanh khoản: {volume}",
-        f"- Xu hướng ngắn hạn: {trend_from_snapshot(row)}",
-        "- Điểm nổi bật:",
+        f"- **Giá hiện tại:** {price_line}",
+        f"- **Thanh khoản:** {volume}",
+        f"- **Xu hướng ngắn hạn:** {trend_from_snapshot(row)}",
+        "- **Điểm nổi bật:**",
     ]
     lines.extend(f"  - {bullet}" for bullet in highlights)
-    lines.append("- Rủi ro cần lưu ý:")
+    lines.append("- **Rủi ro cần lưu ý:**")
     lines.extend(f"  - {bullet}" for bullet in risks)
-    lines.append("- Nguồn:")
+    lines.append("- **Nguồn tham khảo:**")
     lines.extend(f"  - {source}" for source in source_bullets(snapshot, chunks))
     return "\n".join(lines)
 

@@ -249,3 +249,96 @@ def render_section_header(label: str, description: str = "") -> None:
     st.subheader(label, divider="blue")
     if description:
         st.caption(description)
+
+
+def render_stock_chart(ticker: str) -> None:
+    if not ticker:
+        return
+    csv_path = PROJECT_ROOT / "data" / "raw" / "csv" / ticker.upper() / "stock_overview_timeseries.csv"
+    if not csv_path.exists():
+        return
+
+    try:
+        import pandas as pd
+        import plotly.graph_objects as go
+        from plotly.subplots import make_subplots
+
+        df = pd.read_csv(csv_path)
+        if df.empty or "date" not in df.columns or "price" not in df.columns:
+            return
+
+        df["date"] = pd.to_datetime(df["date"], errors="coerce")
+        df = df.dropna(subset=["date"]).sort_values("date").drop_duplicates(subset=["date"], keep="last")
+        if len(df) < 2:
+            return
+
+        for col in ["price", "day_high", "day_low", "reference_price"]:
+            if col in df.columns:
+                df[col] = pd.to_numeric(df[col].astype(str).str.replace(",", ""), errors="coerce")
+
+        volume_clean = None
+        if "volume" in df.columns:
+            extracted = df["volume"].astype(str).str.extract(r"([\d,]+)")[0].str.replace(",", "")
+            volume_clean = pd.to_numeric(extracted, errors="coerce").fillna(0)
+
+        fig = make_subplots(
+            rows=2 if volume_clean is not None else 1,
+            cols=1,
+            shared_xaxes=True,
+            vertical_spacing=0.08,
+            row_heights=[0.75, 0.25] if volume_clean is not None else [1.0],
+        )
+
+        has_ohlc = all(col in df.columns and df[col].notna().any() for col in ["day_high", "day_low", "reference_price"])
+        if has_ohlc:
+            fig.add_trace(
+                go.Candlestick(
+                    x=df["date"],
+                    open=df["reference_price"],
+                    high=df["day_high"],
+                    low=df["day_low"],
+                    close=df["price"],
+                    name=f"Giá {ticker.upper()}",
+                    increasing_line_color="#26a69a",
+                    decreasing_line_color="#ef5350",
+                ),
+                row=1,
+                col=1,
+            )
+        else:
+            fig.add_trace(
+                go.Scatter(
+                    x=df["date"],
+                    y=df["price"],
+                    mode="lines+markers",
+                    name=f"Giá {ticker.upper()}",
+                    line=dict(color="#0877e8", width=2.5),
+                ),
+                row=1,
+                col=1,
+            )
+
+        if volume_clean is not None:
+            fig.add_trace(
+                go.Bar(
+                    x=df["date"],
+                    y=volume_clean,
+                    name="Khối lượng",
+                    marker_color="rgba(25, 185, 242, 0.45)",
+                ),
+                row=2,
+                col=1,
+            )
+
+        fig.update_layout(
+            title=dict(text=f"📈 Biến động giá & Khối lượng: {ticker.upper()}", font=dict(size=14, color="#0A3D91")),
+            xaxis_rangeslider_visible=False,
+            height=320,
+            margin=dict(l=20, r=20, t=35, b=20),
+            paper_bgcolor="rgba(0,0,0,0)",
+            plot_bgcolor="rgba(240,246,255,0.4)",
+            legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
+        )
+        st.plotly_chart(fig, use_container_width=True)
+    except Exception:
+        pass

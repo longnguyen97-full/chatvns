@@ -9,7 +9,6 @@ from functools import lru_cache
 import requests
 
 from app.config import (
-    HF_API_KEY,
     RERANK_API_RETRIES,
     RERANK_API_RETRY_BACKOFF,
     RERANK_API_TIMEOUT,
@@ -17,6 +16,7 @@ from app.config import (
     RERANK_BATCH_SIZE,
     RERANK_ENABLED,
 )
+from app.runtime_auth import get_hf_api_key
 from app.schemas import RetrievedChunk
 
 
@@ -33,7 +33,7 @@ class BGEReranker:
             return []
         if not self.enabled:
             return chunks[:top_k]
-        if not HF_API_KEY:
+        if not get_hf_api_key():
             return self._fallback(chunks, top_k, "missing_hf_api_key")
 
         try:
@@ -92,7 +92,10 @@ class BGEReranker:
         ]
 
     def _api_scores(self, query: str, documents: list[str]) -> list[float]:
-        headers = {"Authorization": f"Bearer {HF_API_KEY}"}
+        api_key = get_hf_api_key()
+        if not api_key:
+            raise RuntimeError("Enter a Hugging Face token to use reranking")
+        headers = {"Authorization": f"Bearer {api_key}"}
         payload = {
             "inputs": [{"text": query, "text_pair": document} for document in documents],
             "options": {"wait_for_model": True},

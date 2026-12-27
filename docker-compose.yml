@@ -20,6 +20,24 @@ services:
       - redis_data:/data
     command: ["redis-server", "--appendonly", "yes"]
 
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: chatvns-app
+    ports:
+      - "8501:8501"
+    environment:
+      - QDRANT_URL=http://qdrant:6333
+      - REDIS_URL=redis://redis:6379/0
+    env_file:
+      - .env
+    volumes:
+      - ./data:/workspace/data
+    depends_on:
+      - qdrant
+      - redis
+
 volumes:
   qdrant_storage:
   redis_data:
